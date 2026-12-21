@@ -18,6 +18,8 @@ reference composition (``numerics="reference"``, the wall-x model under autocast
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import torch
 from torch import nn
 
@@ -119,20 +121,22 @@ class OptimizedVision(_FormatStage):
             ``[N / merge², out_hidden_size]`` BF16.
         """
         c, ops = self.config, self.ops
-        x = ops.gemm_epilogue(pixel_values.to(DTYPE), self.patch.weight, self.patch.bias)
-        x = x + ops.pos_embed_interp(self.pos_embed, grids, c.spatial_merge_size)
-        angles = ops.rot_pos(self.inv_freq, grids, c.spatial_merge_size)
-        cos, sin = angles.cos(), angles.sin()
-        for block in self.blocks:
-            x = self._block(block, x, cos, sin, cu_seqlens)
-        m = self.merger
-        merged = ops.layer_norm_cast(x, m.norm_weight, m.norm_bias, c.eps).reshape(-1, self.merge_width)
-        if self.fmt == "nvfp4":  # the merger's GEMMs are NVFP4 with NVFP4 blocks, else BF16
-            hidden = ops.nvfp4_gemm_epilogue(ops.nvfp4_quantize(merged), m.quantized("fc1_weight"), m.fc1_bias,
-                                             activation="gelu", out_quant=True)
-            return ops.nvfp4_gemm_epilogue(hidden, m.quantized("fc2_weight"), m.fc2_bias)
-        hidden = ops.gemm_epilogue(merged, m.fc1_weight, m.fc1_bias, activation="gelu")
-        return ops.gemm_epilogue(hidden, m.fc2_weight, m.fc2_bias)
+        scope = getattr(ops.mxfp8_quantize, "unswizzled_scope", nullcontext) if self.fmt == "mxfp8" else nullcontext
+        with scope():
+            x = ops.gemm_epilogue(pixel_values.to(DTYPE), self.patch.weight, self.patch.bias)
+            x = x + ops.pos_embed_interp(self.pos_embed, grids, c.spatial_merge_size)
+            angles = ops.rot_pos(self.inv_freq, grids, c.spatial_merge_size)
+            cos, sin = angles.cos(), angles.sin()
+            for block in self.blocks:
+                x = self._block(block, x, cos, sin, cu_seqlens)
+            m = self.merger
+            merged = ops.layer_norm_cast(x, m.norm_weight, m.norm_bias, c.eps).reshape(-1, self.merge_width)
+            if self.fmt == "nvfp4":  # the merger's GEMMs are NVFP4 with NVFP4 blocks, else BF16
+                hidden = ops.nvfp4_gemm_epilogue(ops.nvfp4_quantize(merged), m.quantized("fc1_weight"), m.fc1_bias,
+                                                 activation="gelu", out_quant=True)
+                return ops.nvfp4_gemm_epilogue(hidden, m.quantized("fc2_weight"), m.fc2_bias)
+            hidden = ops.gemm_epilogue(merged, m.fc1_weight, m.fc1_bias, activation="gelu")
+            return ops.gemm_epilogue(hidden, m.fc2_weight, m.fc2_bias)
 
     def _block(self, block, x, cos, sin, cu_seqlens):
         """One ViT block. With MXFP8 or NVFP4 GEMMs every GEMM input is the BF16 tensor of the BF16 block, quantized:
@@ -216,27 +220,29 @@ class OptimizedPrefill(_FormatStage):
         eps, full = c.rms_norm_eps, c.full_attention_layers
         p = h.shape[1]
         rows = keep.to(DTYPE)[:, None] if self.fmt == "nvfp4" else keep  # zeroes the DeltaNet input's padding rows
-        h, x = self._norm(h, self.layers[0].input_norm, c.layer_types[0])
-        for i, layer in enumerate(self.layers):
-            if c.layer_types[i] == "full_attention":
-                q, k, v, gate = ops.qkv_norm_split(self._qkv(x, layer).view(1, p, -1), layer.q_norm,
-                                                   layer.k_norm, heads, kv_heads, d, eps)
-                q, k = ops.rope_full(q, k, cos, sin, c.rotary_dim)
-                slot = full.index(i)
-                prompt_kv[slot, 0].copy_(k.transpose(1, 2))
-                prompt_kv[slot, 1].copy_(v.transpose(1, 2))
-                if i == full[-1]:
-                    return
-                o = ops.gated_causal_attention(q[0], k[0], v[0], gate.reshape(p, -1), scale=d ** -0.5)
-                mixed = self._gemm(o.reshape(p, -1), layer, "o")
-            else:
-                qkv, zba = self._delta_input(x, layer, rows)
-                o = ops.gated_delta_net(qkv.view(1, p, -1), zba.view(1, p, -1), layer.conv_weight, layer.A_log,
-                                        layer.dt_bias, layer.norm_weight, hk, hv, dk, dv, eps)
-                mixed = self._gemm(o.view(p, -1), layer, "out")
-            h, x = self._norm(h, layer.post_norm, "mlp", mixed, layer_idx=i)
-            h, x = self._norm(h, self.layers[i + 1].input_norm, c.layer_types[i + 1], self._mlp(x, layer),
-                              layer_idx=i)
+        scope = getattr(ops.mxfp8_quantize, "unswizzled_scope", nullcontext) if self.fmt == "mxfp8" else nullcontext
+        with scope():
+            h, x = self._norm(h, self.layers[0].input_norm, c.layer_types[0])
+            for i, layer in enumerate(self.layers):
+                if c.layer_types[i] == "full_attention":
+                    q, k, v, gate = ops.qkv_norm_split(self._qkv(x, layer).view(1, p, -1), layer.q_norm,
+                                                       layer.k_norm, heads, kv_heads, d, eps)
+                    q, k = ops.rope_full(q, k, cos, sin, c.rotary_dim)
+                    slot = full.index(i)
+                    prompt_kv[slot, 0].copy_(k.transpose(1, 2))
+                    prompt_kv[slot, 1].copy_(v.transpose(1, 2))
+                    if i == full[-1]:
+                        return
+                    o = ops.gated_causal_attention(q[0], k[0], v[0], gate.reshape(p, -1), scale=d ** -0.5)
+                    mixed = self._gemm(o.reshape(p, -1), layer, "o")
+                else:
+                    qkv, zba = self._delta_input(x, layer, rows)
+                    o = ops.gated_delta_net(qkv.view(1, p, -1), zba.view(1, p, -1), layer.conv_weight, layer.A_log,
+                                            layer.dt_bias, layer.norm_weight, hk, hv, dk, dv, eps)
+                    mixed = self._gemm(o.view(p, -1), layer, "out")
+                h, x = self._norm(h, layer.post_norm, "mlp", mixed, layer_idx=i)
+                h, x = self._norm(h, self.layers[i + 1].input_norm, c.layer_types[i + 1], self._mlp(x, layer),
+                                  layer_idx=i)
 
     def _norm(self, h, weight, consumer: str, branch=None, layer_idx=-1):
         """Add ``branch`` (``[P, hidden]``, None for the first layer) to the stream ``h`` (``[1, P, hidden]``) and

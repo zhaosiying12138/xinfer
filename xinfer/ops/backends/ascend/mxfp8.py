@@ -8,6 +8,9 @@ that representation per weight lifetime via ``_native.derived``.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import threading
+
 import torch
 import torch.nn.functional as F
 
@@ -46,6 +49,40 @@ _HAS_MXFP8 = (
 _MXFP8_REQUIRES = torch_npu if _HAS_MXFP8 else None
 _MXFP8_PLATFORMS = PLATFORMS or ("ascend950dt9582",)
 _MXFP8_VERSION = None if not _HAS_MXFP8 else f"torch_npu {torch_npu.__version__}"
+_UNSWIZZLED_SCOPE = threading.local()
+
+
+def _in_unswizzled_scope() -> bool:
+    return getattr(_UNSWIZZLED_SCOPE, "depth", 0) > 0
+
+
+@contextmanager
+def _unswizzled_scope():
+    """Let internal model stages pass raw Ascend MX scales without SWIZZLE_32_4_4 repacking."""
+    depth = getattr(_UNSWIZZLED_SCOPE, "depth", 0)
+    _UNSWIZZLED_SCOPE.depth = depth + 1
+    try:
+        yield
+    finally:
+        _UNSWIZZLED_SCOPE.depth = depth
+
+
+def _is_raw_mx_scale(scales: torch.Tensor, rows: int, k: int) -> bool:
+    blocks_half = (k // BLOCK + 1) // 2
+    return (
+        scales.ndim == 3
+        and scales.shape == (rows, blocks_half, 2)
+        and scales.is_contiguous()
+    )
+
+
+def _finalize_scale(mx_scale: torch.Tensor, rows: int, k: int) -> torch.Tensor:
+    if _in_unswizzled_scope() and _is_raw_mx_scale(mx_scale, rows, k):
+        mx_scale._ascend_mx_info = (mx_scale, rows, k, mx_scale.data_ptr())
+        return mx_scale
+    return _pack_swizzle(mx_scale, rows, k)
+
+
 def _pack_swizzle(mx_scale: torch.Tensor, rows: int, k: int) -> torch.Tensor:
     """Pack CANN ``[M, ceil(K / 64), 2]`` uint8 E8M0 scales into ``SWIZZLE_32_4_4``."""
     blocks = k // BLOCK
@@ -86,6 +123,8 @@ def _unpack_swizzle(scales: torch.Tensor, rows: int, k: int) -> torch.Tensor:
     info = getattr(scales, "_ascend_mx_info", None)
     if info is not None and info[1] == rows and info[2] == k and info[3] == scales.data_ptr():
         return info[0]
+    if _is_raw_mx_scale(scales, rows, k):
+        return scales
     blocks = k // BLOCK
     padded_rows = (rows + 127) // 128 * 128
     padded_blocks = (blocks + 3) // 4 * 4
@@ -181,8 +220,10 @@ def mxfp8_quantize(x, *, share_scale_128=True):
         block_size=BLOCK,
         scale_alg=0,
     )
-    return q, _pack_swizzle(mx_scale, x.shape[0], x.shape[1])
+    return q, _finalize_scale(mx_scale, x.shape[0], x.shape[1])
 
+
+mxfp8_quantize.unswizzled_scope = _unswizzled_scope
 
 
 def _pair_supported(a_q, a_scales, w_q, w_scales, bias=None) -> bool:
@@ -209,7 +250,7 @@ def _pair_supported(a_q, a_scales, w_q, w_scales, bias=None) -> bool:
     if m <= 0 or n <= 0 or k <= 0 or wk != k or k % BLOCK:
         return False
     if (
-        a_scales.numel() < scale_elements(m, k)
+        (a_scales.numel() < scale_elements(m, k) and not _is_raw_mx_scale(a_scales, m, k))
         or w_scales.numel() < scale_elements(n, k)
     ):
         return False
@@ -259,7 +300,7 @@ def mxfp8_rmsnorm_quantize(x, weight, eps, *, share_scale_128=True):
         round_mode="rint",
         dst_type=_E4M3_DTYPE,
     )
-    return q, _pack_swizzle(mx_scale, x.shape[0], x.shape[1])
+    return q, _finalize_scale(mx_scale, x.shape[0], x.shape[1])
 
 
 def _add_rmsnorm_quant_supported(x, residual, weight, eps) -> bool:
@@ -296,7 +337,7 @@ def mxfp8_add_rms_norm_quantize(x, residual, weight, eps):
     )
     q2 = q.reshape(-1, k)
     mx2 = mx_scale.reshape(q2.shape[0], mx_scale.shape[-2], mx_scale.shape[-1])
-    return x_out, (q2, _pack_swizzle(mx2, q2.shape[0], k))
+    return x_out, (q2, _finalize_scale(mx2, q2.shape[0], k))
 
 
 def _silu_mul_quant_supported(gate_up, *, share_scale_128=True) -> bool:
@@ -324,7 +365,7 @@ def mxfp8_silu_mul_quantize(gate_up, *, share_scale_128=True):
         round_mode="rint",
         scale_alg=0,
     )
-    return q, _pack_swizzle(mx_scale, gate_up.shape[0], gate_up.shape[1] // 2)
+    return q, _finalize_scale(mx_scale, gate_up.shape[0], gate_up.shape[1] // 2)
 
 
 def _gemm_rope_supported(a_q, a_scales, w_q, w_scales, bias, table, q_dim, k_dim, head_dim) -> bool:
@@ -432,7 +473,7 @@ def mxfp8_zero_centered_rms_norm_quantize(x, weight, eps):
         round_mode="rint",
         dst_type=_E4M3_DTYPE,
     )
-    return q, _pack_swizzle(mx_scale, x2.shape[0], x2.shape[1])
+    return q, _finalize_scale(mx_scale, x2.shape[0], x2.shape[1])
 
 
 @register("mxfp8_add_zero_centered_rms_norm_quantize", backend="ascend", priority=PRIORITY, platforms=_MXFP8_PLATFORMS,
@@ -451,7 +492,7 @@ def mxfp8_add_zero_centered_rms_norm_quantize(x, residual, weight, eps):
     )
     q2 = q.reshape(-1, k)
     mx2 = mx_scale.reshape(q2.shape[0], mx_scale.shape[-2], mx_scale.shape[-1])
-    return x_out, (q2, _pack_swizzle(mx2, q2.shape[0], k))
+    return x_out, (q2, _finalize_scale(mx2, q2.shape[0], k))
 
 
 _ACTIVATIONS = {

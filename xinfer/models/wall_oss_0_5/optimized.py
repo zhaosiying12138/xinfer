@@ -125,23 +125,25 @@ class OptimizedVision(_FormatStage):
             merged = ops.gemm_epilogue(normed.reshape(-1, self.merge_width), self.merger.fc1_weight,
                                        self.merger.fc1_bias, activation="gelu")
             return ops.gemm_epilogue(merged, self.merger.fc2_weight, self.merger.fc2_bias)[layout["reverse_index"]]
-        for i, block in enumerate(self.blocks):
-            cu_seqlens = layout["cu_full"] if i in c.fullatt_block_indexes else layout["cu_window"]
-            normed = ops.mxfp8_quantize(ops.rms_norm(x, block.norm1, eps))
-            qkv = ops.mxfp8_qkv_rope_epilogue(normed, block.quantized("qkv_weight"), block.qkv_bias,
-                                              cos, sin, heads, d)
-            q, k, v = qkv.view(n, 3, heads, d).unbind(1)
-            o = ops.varlen_attention(q, k, v, cu_seqlens).reshape(n, -1)
-            x = ops.mxfp8_gemm_epilogue(ops.mxfp8_quantize(o), block.quantized("proj_weight"), block.proj_bias,
-                                        residual=x)
-            normed = ops.mxfp8_quantize(ops.rms_norm(x, block.norm2, eps))
-            gu = ops.mxfp8_gemm_epilogue(normed, block.quantized("gate_up_weight"), block.gate_up_bias)
-            hidden = ops.mxfp8_silu_mul_quantize(gu)
-            x = ops.mxfp8_gemm_epilogue(hidden, block.quantized("down_weight"), block.down_bias, residual=x)
-        normed = ops.rms_norm(x, self.merger.norm, eps)
-        merged = self._gemm(normed.reshape(-1, self.merge_width), self.merger, "fc1_weight",
-                            self.merger.fc1_bias, activation="gelu", out_quant=True)
-        return self._gemm(merged, self.merger, "fc2_weight", self.merger.fc2_bias)[layout["reverse_index"]]
+        scope = getattr(ops.mxfp8_quantize, "unswizzled_scope", nullcontext)
+        with scope():
+            for i, block in enumerate(self.blocks):
+                cu_seqlens = layout["cu_full"] if i in c.fullatt_block_indexes else layout["cu_window"]
+                normed = ops.mxfp8_quantize(ops.rms_norm(x, block.norm1, eps))
+                qkv = ops.mxfp8_qkv_rope_epilogue(normed, block.quantized("qkv_weight"), block.qkv_bias,
+                                                  cos, sin, heads, d)
+                q, k, v = qkv.view(n, 3, heads, d).unbind(1)
+                o = ops.varlen_attention(q, k, v, cu_seqlens).reshape(n, -1)
+                x = ops.mxfp8_gemm_epilogue(ops.mxfp8_quantize(o), block.quantized("proj_weight"), block.proj_bias,
+                                            residual=x)
+                normed = ops.mxfp8_quantize(ops.rms_norm(x, block.norm2, eps))
+                gu = ops.mxfp8_gemm_epilogue(normed, block.quantized("gate_up_weight"), block.gate_up_bias)
+                hidden = ops.mxfp8_silu_mul_quantize(gu)
+                x = ops.mxfp8_gemm_epilogue(hidden, block.quantized("down_weight"), block.down_bias, residual=x)
+            normed = ops.rms_norm(x, self.merger.norm, eps)
+            merged = self._gemm(normed.reshape(-1, self.merge_width), self.merger, "fc1_weight",
+                                self.merger.fc1_bias, activation="gelu", out_quant=True)
+            return self._gemm(merged, self.merger, "fc2_weight", self.merger.fc2_bias)[layout["reverse_index"]]
 
     def quantize_weights(self) -> None:
         """After loading: convert the blocks' and merger's GEMM weights to the stage's format."""
@@ -195,24 +197,26 @@ class OptimizedPrefill(_FormatStage):
         p = h.shape[1]
         last = len(self.layers) - 1
         if self.fmt is not None:
-            normed = ops.mxfp8_rmsnorm_quantize(h.view(p, -1), self.layers[0].input_norm, eps)
-            cos_r, sin_r = cos[None], sin[None]
-            for i, layer in enumerate(self.layers):
-                keys, values = prompt_kv[i, 0, 0], prompt_kv[i, 1, 0]  # [KV, P, D]
-                qkv = self._gemm(normed, layer, "qkv", layer.qkv_bias)
-                q, k, v = qkv.split((heads * d, kv_heads * d, kv_heads * d), dim=-1)
-                q, k = ops.rope_full(q.view(1, p, heads, d), k.view(1, p, kv_heads, d), cos_r, sin_r, d)
-                keys.copy_(k[0].transpose(0, 1))
-                values.copy_(v.view(p, kv_heads, d).transpose(0, 1))
-                if i == last:
-                    return
-                o = ops.causal_attention(q, k, v.view(1, p, kv_heads, d))
-                o_proj = self._gemm(o.reshape(p, -1), layer, "o")
-                h, normed = ops.mxfp8_add_rms_norm_quantize(o_proj.view(1, p, -1), h, layer.post_norm, eps)
-                hidden = ops.mxfp8_gemm_glu_quantize(normed, layer.quantized("gate_up"))
-                down_proj = self._gemm(hidden, layer, "down")
-                h, normed = ops.mxfp8_add_rms_norm_quantize(down_proj.view(1, p, -1), h,
-                                                            self.layers[i + 1].input_norm, eps)
+            scope = getattr(ops.mxfp8_quantize, "unswizzled_scope", nullcontext)
+            with scope():
+                normed = ops.mxfp8_rmsnorm_quantize(h.view(p, -1), self.layers[0].input_norm, eps)
+                cos_r, sin_r = cos[None], sin[None]
+                for i, layer in enumerate(self.layers):
+                    keys, values = prompt_kv[i, 0, 0], prompt_kv[i, 1, 0]  # [KV, P, D]
+                    qkv = self._gemm(normed, layer, "qkv", layer.qkv_bias)
+                    q, k, v = qkv.split((heads * d, kv_heads * d, kv_heads * d), dim=-1)
+                    q, k = ops.rope_full(q.view(1, p, heads, d), k.view(1, p, kv_heads, d), cos_r, sin_r, d)
+                    keys.copy_(k[0].transpose(0, 1))
+                    values.copy_(v.view(p, kv_heads, d).transpose(0, 1))
+                    if i == last:
+                        return
+                    o = ops.causal_attention(q, k, v.view(1, p, kv_heads, d))
+                    o_proj = self._gemm(o.reshape(p, -1), layer, "o")
+                    h, normed = ops.mxfp8_add_rms_norm_quantize(o_proj.view(1, p, -1), h, layer.post_norm, eps)
+                    hidden = ops.mxfp8_gemm_glu_quantize(normed, layer.quantized("gate_up"))
+                    down_proj = self._gemm(hidden, layer, "down")
+                    h, normed = ops.mxfp8_add_rms_norm_quantize(down_proj.view(1, p, -1), h,
+                                                                self.layers[i + 1].input_norm, eps)
             return
         normed = ops.rms_norm(h, self.layers[0].input_norm, eps)
         for i, layer in enumerate(self.layers):
