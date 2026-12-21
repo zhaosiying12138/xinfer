@@ -30,6 +30,7 @@ from typing import Any
 
 import torch
 
+from xinfer.engine.batching import MergedInputs
 from xinfer.models.interface import PreparedRequest, StageBatch, VLAModel
 from xinfer.platforms.devices import device_module_for, graph_api_for
 
@@ -199,6 +200,7 @@ class LaneCUDAGraphs:
         self._graphs: OrderedDict[tuple, _Captured] = OrderedDict()
         # Input names each stage reads; may be shared by the lanes of an engine.
         self._reads: dict[str, set[str]] = reads if reads is not None else {}
+        self._sorted_reads: dict[str, tuple[int, list[str]]] = {}
         self.warmed_up = False
         self.warmup_inputs: dict[str, list[Mapping[str, Any]]] = {}
         self.stats = dict(captures=0, captures_after_warmup=0, replays=0, eager=0, evictions=0, capture_ms=0.0)
@@ -219,16 +221,36 @@ class LaneCUDAGraphs:
             by name: ``(name, shape, dtype)`` for a tensor (the full shape, so each padded length gets its own graph),
             ``(name, frozen value)`` for a host value and ``(name, None)`` for an absent name.
         """
+        reads = self._reads.get(stage)
+        if not reads:
+            return (stage, batch_size, ())
+        cached = self._sorted_reads.get(stage)
+        if cached is None or cached[0] != len(reads):
+            ordered = sorted(reads)
+            self._sorted_reads[stage] = (len(reads), ordered)
+        else:
+            ordered = cached[1]
         parts = []
-        for name in sorted(self._reads.get(stage, ())):
-            if name not in inputs:
-                parts.append((name, None))
-                continue
-            value = inputs[name]
-            if torch.is_tensor(value):
-                parts.append((name, tuple(value.shape), value.dtype))
-            else:
-                parts.append((name, _freeze(value)))
+        if isinstance(inputs, MergedInputs):
+            for name in ordered:
+                if name not in inputs:
+                    parts.append((name, None))
+                    continue
+                is_tensor, meta = inputs.peek_meta(name)
+                if is_tensor:
+                    parts.append((name, meta[0], meta[1]))
+                else:
+                    parts.append((name, _freeze(meta)))
+        else:
+            for name in ordered:
+                if name not in inputs:
+                    parts.append((name, None))
+                    continue
+                value = inputs[name]
+                if torch.is_tensor(value):
+                    parts.append((name, tuple(value.shape), value.dtype))
+                else:
+                    parts.append((name, _freeze(value)))
         return (stage, batch_size, tuple(parts))
 
     def known(self, stage: str, batch_size: int, inputs: Mapping[str, Any]) -> bool:
@@ -296,6 +318,8 @@ class LaneCUDAGraphs:
         key = self._key(stage, batch_size, inputs) if stage in self._reads else None
         captured = self._graphs.get(key) if key is not None else None
         if captured is None:
+            if isinstance(inputs, MergedInputs) and inputs.is_restricted:
+                inputs = inputs.unrestricted()
             if self.warmed_up and self.policy.on_miss_after_warmup != "capture":
                 if self.policy.on_miss_after_warmup == "error":
                     raise CUDAGraphMiss(f"no graph for {stage} {key[2] if key is not None else ()}")
@@ -314,10 +338,14 @@ class LaneCUDAGraphs:
                 self.stats["evictions"] += 1
         else:
             self._graphs.move_to_end(key)
-        for name, view in captured.inputs.items():
-            source = inputs[name]
-            if source.data_ptr() != view.data_ptr():
-                view.copy_(source, non_blocking=True)
+        if isinstance(inputs, MergedInputs):
+            for name, view in captured.inputs.items():
+                inputs.copy_into(name, view)
+        else:
+            for name, view in captured.inputs.items():
+                source = inputs[name]
+                if source.data_ptr() != view.data_ptr():
+                    view.copy_(source, non_blocking=True)
         captured.graph.replay()
         self.stats["replays"] += 1
         return captured.out

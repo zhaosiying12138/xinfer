@@ -58,7 +58,8 @@ def compat_shape(value: torch.Tensor, batch_axis: int, seq_axis: int | None = No
 
 
 def merge(views: Sequence[Mapping[str, Any]], batch_axes: Mapping[str, int],
-          ragged: Mapping[str, tuple[int, int]]) -> Mapping[str, Any]:
+          ragged: Mapping[str, tuple[int, int]],
+          *, reads: set[str] | frozenset[str] | None = None) -> Mapping[str, Any]:
     """Merge per-request inputs into one batch (see the module docstring).
 
     ``batch_axes`` gives the batch axis of non-ragged tensors (default 0).
@@ -88,7 +89,7 @@ def merge(views: Sequence[Mapping[str, Any]], batch_axes: Mapping[str, int],
                 merged[name + LENGTHS_SUFFIX] = torch.full((1,), value.shape[seq_axis], dtype=torch.int32,
                                                            device=value.device)
         return merged
-    return MergedInputs(views, batch_axes, ragged)
+    return MergedInputs(views, batch_axes, ragged, reads=reads)
 
 
 class MergedInputs(Mapping):
@@ -101,24 +102,108 @@ class MergedInputs(Mapping):
     """
 
     def __init__(self, views: Sequence[Mapping[str, Any]], batch_axes: Mapping[str, int],
-                 ragged: Mapping[str, tuple[int, int]]):
+                 ragged: Mapping[str, tuple[int, int]], *, reads: set[str] | frozenset[str] | None = None):
         """Collect the mergeable input names; no tensor is merged yet.
 
         Args:
             views: per-request input mappings, in batch order (at least one).
             batch_axes: batch axis of each non-ragged tensor name (default 0).
             ragged: ``{name: (batch_axis, seq_axis)}`` of handoff tensors whose length may differ.
+            reads: optional set of input names the consumer stage reads; limits mergeability checks to them.
         """
         self._views, self._axes, self._ragged = list(views), dict(batch_axes), dict(ragged)
         self._cache: dict[str, Any] = {}
+        self.is_restricted = reads is not None
         names = []
-        for name, value in self._views[0].items():
-            if name in self._ragged:
-                if all(name in view for view in self._views[1:]):
-                    names += [name, name + LENGTHS_SUFFIX]
-            elif self._mergeable(name, value):
-                names.append(name)
+        first = self._views[0]
+        if reads is None:
+            for name, value in first.items():
+                if name in self._ragged:
+                    if all(name in view for view in self._views[1:]):
+                        names += [name, name + LENGTHS_SUFFIX]
+                elif self._mergeable(name, value):
+                    names.append(name)
+        else:
+            seen_ragged: set[str] = set()
+            for name in reads:
+                if name.endswith(LENGTHS_SUFFIX):
+                    base = name[:-len(LENGTHS_SUFFIX)]
+                    if base in self._ragged and base in first and all(base in view for view in self._views[1:]):
+                        if base not in seen_ragged:
+                            seen_ragged.add(base)
+                            names += [base, name]
+                    continue
+                if name not in first:
+                    continue
+                if name in self._ragged:
+                    if all(name in view for view in self._views[1:]):
+                        if name not in seen_ragged:
+                            seen_ragged.add(name)
+                            names += [name, name + LENGTHS_SUFFIX]
+                elif self._mergeable(name, first[name]):
+                    names.append(name)
         self._names = dict.fromkeys(names)
+
+    def unrestricted(self) -> MergedInputs:
+        """Return an unrestricted view over the same per-request mappings, preserving cached entries."""
+        if not self.is_restricted:
+            return self
+        full = MergedInputs(self._views, self._axes, self._ragged)
+        full._cache.update(self._cache)
+        return full
+
+    def peek_meta(self, name: str) -> tuple[bool, Any]:
+        """Return ``(is_tensor, (shape, dtype))`` or ``(False, host_value)`` without materializing merged tensors."""
+        if name in self._cache:
+            val = self._cache[name]
+            if torch.is_tensor(val):
+                return True, (tuple(val.shape), val.dtype)
+            return False, val
+        if name.endswith(LENGTHS_SUFFIX):
+            base = name[:-len(LENGTHS_SUFFIX)]
+            if base in self._ragged:
+                return True, ((len(self._views),), torch.int32)
+        if name in self._ragged:
+            batch_axis, seq_axis = self._ragged[name]
+            v0 = self._views[0][name]
+            shape = list(v0.shape)
+            shape[batch_axis] = len(self._views)
+            shape[seq_axis] = max(view[name].shape[seq_axis] for view in self._views)
+            return True, (tuple(shape), v0.dtype)
+        v0 = self._views[0][name]
+        if torch.is_tensor(v0):
+            axis = self._axes.get(name, 0)
+            shape = list(v0.shape)
+            shape[axis] = sum(view[name].shape[axis] for view in self._views)
+            return True, (tuple(shape), v0.dtype)
+        return False, v0
+
+    def copy_into(self, name: str, dst: torch.Tensor) -> None:
+        """Merge tensor ``name`` directly into static destination ``dst`` without a temporary batch allocation."""
+        if name in self._cache:
+            src = self._cache[name]
+            if src.data_ptr() != dst.data_ptr():
+                dst.copy_(src, non_blocking=True)
+            return
+        if name.endswith(LENGTHS_SUFFIX):
+            base = name[:-len(LENGTHS_SUFFIX)]
+            if base in self._ragged:
+                seq_axis = self._ragged[base][1]
+                host = torch.tensor([view[base].shape[seq_axis] for view in self._views], dtype=torch.int32,
+                                    pin_memory=dst.device.type == "cuda")
+                dst.copy_(host, non_blocking=True)
+                return
+        if name in self._ragged:
+            batch_axis, seq_axis = self._ragged[name]
+            parts = [view[name] for view in self._views]
+            lengths = [tensor.shape[seq_axis] for tensor in parts]
+            longest = max(lengths)
+            if any(length < longest for length in lengths):
+                dst.zero_()
+            for i, (tensor, length) in enumerate(zip(parts, lengths)):
+                dst.narrow(batch_axis, i, 1).narrow(seq_axis, longest - length, length).copy_(tensor, non_blocking=True)
+            return
+        torch.cat([view[name] for view in self._views], dim=self._axes.get(name, 0), out=dst)
 
     def _mergeable(self, name: str, value: Any) -> bool:
         """Whether non-ragged input ``name`` can be merged across all requests.
