@@ -25,6 +25,7 @@ from xinfer.models.registry import WALL_OSS_0_5_ID
 from xinfer.models.processing import (
     SegmentTokenizer,
     _view_pool,
+    _wirefast,
     text_length_range,
     check_image_preprocess_device,
     device_image,
@@ -245,6 +246,21 @@ def load_tokenizer(checkpoint: Path):
 # --------------------------------------------------------------------------
 # Images
 # --------------------------------------------------------------------------
+
+
+def _wire_view_fast(value):
+    """``wire_view`` for the device path with the GIL released for the wire decodes and copies."""
+    if isinstance(value, str):
+        if _wirefast is not None:
+            decoded = _wirefast.b64decode(value)
+            if decoded is not None:
+                return decoded
+    elif isinstance(value, (bytearray, memoryview)):
+        if _wirefast is not None:
+            copied = _wirefast.to_bytearray(value)
+            if copied is not None:
+                return copied
+    return wire_view(value)
 
 
 def resize_view(image: np.ndarray, target: int, config: ProcessingConfig) -> np.ndarray:
@@ -605,7 +621,7 @@ class WallOSS05InputProcessor:
         if config.image_preprocess_device == "gpu":
             # JPEG bytes go to the device decoder; other encodings are decoded here and resized on the device.
             pool = _view_pool()
-            futures = [pool.submit(wire_view, views[camera.wire_key]) for camera in config.cameras]
+            futures = [pool.submit(_wire_view_fast, views[camera.wire_key]) for camera in config.cameras]
             images, shapes = [], []
             for future, target in zip(futures, targets):
                 image = future.result()

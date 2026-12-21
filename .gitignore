@@ -24,6 +24,10 @@ htmlcov/
 # The Ascend kernel library built from xinfer/ops/backends/ascend/src
 /xinfer/ops/backends/ascend/xinfer_kernels_ascend.so
 
+# Optional host helpers built for the service's Python ABI.
+/xinfer/_*.so
+/xinfer/_*.pyd
+
 # Local configuration and credentials
 .env
 .env.*
@@ -37,3 +41,7 @@ Thumbs.db
 /datasets/
 /outputs/
 /runs/
+
+# Ascend kernel build products
+xinfer/ops/backends/ascend/lib/
+xinfer/ops/backends/ascend/src/.build/

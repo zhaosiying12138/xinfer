@@ -19,6 +19,11 @@ import torch
 
 from xinfer.models.interface import DeviceImage
 
+try:
+    from xinfer import _wirefast
+except ImportError:  # optional host extension
+    _wirefast = None
+
 # Where camera views are decoded and resized: in the processor ("cpu") or by the engine on the device ("gpu").
 IMAGE_PREPROCESS_DEVICES = ("cpu", "gpu")
 
@@ -108,6 +113,13 @@ def device_image(image, sizes, resize, *, prefetch=None) -> DeviceImage:
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="The given buffer is not writable", category=UserWarning)
             data = torch.frombuffer(image, dtype=torch.uint8)
+    elif (_wirefast is not None and isinstance(image, np.ndarray) and image.dtype == np.uint8
+          and image.flags.c_contiguous and not image.flags.writeable):
+        # a read-only wire frame: one GIL-released copy to a writeable view, then require passes it through.
+        buffer = _wirefast.to_bytearray(image)
+        if buffer is not None:
+            image = np.frombuffer(buffer, dtype=np.uint8).reshape(image.shape)
+        data = torch.from_numpy(np.require(image, requirements=("C", "W")))
     else:
         data = torch.from_numpy(np.require(image, requirements=("C", "W")))  # copies a read-only wire frame
     value = DeviceImage(data, tuple(tuple(size) for size in sizes), tuple(resize))

@@ -25,6 +25,7 @@ from xinfer.models.registry import WALL_OSS_1_0_NANO_ID
 from xinfer.models.processing import (
     SegmentTokenizer,
     _view_pool,
+    _wirefast,
     check_image_preprocess_device,
     device_image,
     device_images_ready,
@@ -57,6 +58,21 @@ _OPTIONAL_STATE = {"velocity_decomposed": "velocity_decomposed", "height": "lift
 # Action dims the desktop robot never commands.
 _DESKTOP_MASKED_DOF = ("velocity_decomposed", "height", "head_actions")
 _ARMS = (("left", "follow1_pos"), ("right", "follow2_pos"))
+
+
+def _wire_view_fast(value):
+    """``wire_view`` with the GIL released for the wire decodes."""
+    if isinstance(value, str):
+        if _wirefast is not None:
+            decoded = _wirefast.b64decode(value)
+            if decoded is not None:
+                return decoded
+    elif isinstance(value, (bytearray, memoryview)):
+        if _wirefast is not None:
+            copied = _wirefast.to_bytearray(value)
+            if copied is not None:
+                return copied
+    return wire_view(value)
 
 
 @dataclass(frozen=True)
@@ -519,7 +535,7 @@ class WallOSS10NanoInputProcessor:
             pool = _view_pool()
 
             def handoff(camera):
-                image = wire_view(wire(camera))
+                image = _wire_view_fast(wire(camera))
                 if not (isinstance(image, np.ndarray) or is_jpeg(image)):
                     image = decode_image(image)
                 size = resize_sizes(*source_size(image), c.resolution.get(camera.view, -1), c)
