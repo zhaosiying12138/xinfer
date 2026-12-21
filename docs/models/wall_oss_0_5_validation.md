@@ -200,8 +200,19 @@ Assets: `XINFER_WALL_OSS_0_5_CHECKPOINT`, `XINFER_WALL_OSS_0_5_REFERENCE` (direc
 
 - The optimized composition's warmup coverage with prompt buckets.
 - Batched action requests in the optimized composition (its action stage takes one request per dispatch).
-- MXFP8 and NVFP4.
+- MXFP8 on CUDA and NVFP4.
 - Processing parity for JPEG-encoded views: the capture holds raw arrays. The load runs decode JPEG views without a parity check.
 - `image_preprocess_device="gpu"` beyond the offline checks: closed-loop behaviour.
 - Thor (SM110).
 - Closed-loop task quality; this page covers numerical equivalence, the offline precision checks and speed.
+
+## Ascend 950DT
+
+Measured on Ascend 950DT (`ascend950dt9582`, CANN 9.2.0 runtime, PyTorch 2.10.0, TorchNPU and `xinfer_kernels_ascend.so`) with [wall_oss_0_5.env](../../examples/ascend/wall_oss_0_5.env) and [wall_oss_0_5_mxfp8.env](../../examples/ascend/wall_oss_0_5_mxfp8.env). Closed-loop capacity uses CPU image preprocessing, 8 rounds of 80 requests per robot (first 20 excluded), and [xinfer/tuned/wall-oss-0.5/](../../xinfer/tuned/wall-oss-0.5/) configs.
+
+| Composition | Vision | Prefill | Action | Stage sum | DVPP P50 | CPU P50 | Capacity (robots) | Server P50 / P95 | Peak throughput |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| BF16 | 13.17 ms | 15.66 ms | 7.33 ms | 36.17 ms | 40.0 ms | 41.6 ms | 5 | 113.3 / 131.5 ms | 30.7 req/s |
+| MXFP8 (vision, prefill) | 8.07 ms | 10.50 ms | 7.31 ms | 25.89 ms | 30.1 ms | 31.4 ms | 7 | 95.4 / 110.5 ms | 42.9 req/s |
+
+On the precision gate against the MXFP8 reference composition, MXFP8 measured relative L2 differences of 0.120–0.124 with `all_deterministic=True` and zero graph captures after warmup.

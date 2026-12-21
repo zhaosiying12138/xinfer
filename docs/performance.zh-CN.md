@@ -42,11 +42,38 @@
     <tr>
       <td>WALL-OSS-1.0-Nano</td>
       <td>BF16</td>
-      <td><a href="https://github.com/X-Square-Robot/xinfer/pull/33">昇腾 950DT</a></td>
+      <td>昇腾 950DT</td>
       <td>20.6 ms</td>
       <td>15</td>
-      <td>129 / 163 ms</td>
-      <td>83.9 req/s</td>
+      <td>129 / 164 ms</td>
+      <td>84.5 req/s</td>
+    </tr>
+    <tr>
+      <td>WALL-OSS-1.0-Nano</td>
+      <td>视觉和预填充 MXFP8</td>
+      <td>昇腾 950DT</td>
+      <td>18.6 ms</td>
+      <td>19</td>
+      <td>117 / 151 ms</td>
+      <td>104.5 req/s</td>
+    </tr>
+    <tr>
+      <td>WALL-OSS-0.5</td>
+      <td>BF16</td>
+      <td>昇腾 950DT</td>
+      <td>40.0 ms</td>
+      <td>5</td>
+      <td>113 / 132 ms</td>
+      <td>30.7 req/s</td>
+    </tr>
+    <tr>
+      <td>WALL-OSS-0.5</td>
+      <td>视觉和预填充 MXFP8</td>
+      <td>昇腾 950DT</td>
+      <td>30.1 ms</td>
+      <td>7</td>
+      <td>95 / 111 ms</td>
+      <td>42.9 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-1.0-Nano</td>
@@ -80,4 +107,4 @@ BF16 并发数据来自 11 月 13 日的测试，使用 SM120 算子版本 `7336
 
 ## 昇腾 950DT
 
-这组 BF16 测量的公开构建产物待补充（**TBD**）。仓内算子的编译、设备设置与算子配置见[昇腾指南](ascend950dt.zh-CN.md)。
+数据基于昇腾 950DT（`ascend950dt9582`，CANN 9.2.0 运行时、PyTorch 2.10.0、TorchNPU 与 `xinfer_kernels_ascend.so`）使用 [examples/ascend/](../examples/ascend/) 配方与 [xinfer/tuned/](../xinfer/tuned/) 调优配置测得。表中单请求 P50 采用 NPU DVPP 图像解码与缩放（`image_preprocess_device="gpu"`）；使用 CPU 图像预处理时，WALL-OSS-1.0-Nano 单请求 P50 为 36.0 ms（BF16）和 33.2 ms（MXFP8），WALL-OSS-0.5 为 41.6 ms（BF16）和 31.4 ms（MXFP8）。闭环并发压测使用 CPU 图像预处理和带 RTC 的合成观测，每档运行 8 轮、每台机器人每轮 80 次请求（剔除前 20 次）。构建与设备设置见[昇腾指南](ascend950dt.zh-CN.md)。

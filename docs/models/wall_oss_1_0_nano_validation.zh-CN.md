@@ -42,3 +42,14 @@
 优化组合逐值保留了固定的 RTC 前缀。参考组合的提示词预填充在抽查的 4 条请求上，与采样器仅输入提示词时的输出逐位相同。使用采样器提供的 K/V 缓存后，参考组合的动作阶段在覆盖 flow 和 RTC 的 4 条请求上也逐位相同。端到端比较时，flow、RTC 延迟 3 和 RTC 延迟 6 各 72 条请求上，参考组合归一化动作的平均绝对差依次为 0.0016、0.0014 和 0.0010。另一次版本核对中，xcompute `7336b0d` 与 `0c48a46` 上优化组合的动作在全部 216 条请求上逐位相同。
 
 完整 checkpoint 的测量使用另行保存的权重和采集观测。仓库提供可在本地覆盖两种计算组合的[小型 checkpoint 测试](../../tests/models/test_wall_oss_1_0_nano_tiny.py)。两种组合也都通过了基于录制机器人数据的内部精度门禁。
+
+## 昇腾 950DT
+
+在昇腾 950DT（`ascend950dt9582`，CANN 9.2.0 运行时、PyTorch 2.10.0、TorchNPU 与 `xinfer_kernels_ascend.so`）上使用 [wall_oss_1_0_nano.env](../../examples/ascend/wall_oss_1_0_nano.env) 和 [wall_oss_1_0_nano_mxfp8.env](../../examples/ascend/wall_oss_1_0_nano_mxfp8.env) 测得。闭环容量测试采用 CPU 图像预处理，每档 8 轮、每台机器人 80 次请求（剔除前 20 次），并配合 [xinfer/tuned/wall-oss-1.0-nano/](../../xinfer/tuned/wall-oss-1.0-nano/) 调优配置。
+
+| 计算组合 | 视觉 | 预填充 | 动作 | 阶段合计 | DVPP P50 | CPU P50 | 容量（台） | 服务端 P50 / P95 | 峰值吞吐 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| BF16 | 4.52 ms | 8.72 ms | 5.51 ms | 18.75 ms | 20.6 ms | 36.0 ms | 15 | 129.1 / 164.5 ms | 84.5 req/s |
+| MXFP8（视觉、预填充） | 3.78 ms | 7.33 ms | 5.50 ms | 16.61 ms | 18.6 ms | 33.2 ms | 19 | 116.8 / 150.9 ms | 104.5 req/s |
+
+在对照 BF16 参考组合的精度门禁上，MXFP8 的相对 L2 差异为 0.032–0.072，`all_deterministic=True`，预热后零图捕获。

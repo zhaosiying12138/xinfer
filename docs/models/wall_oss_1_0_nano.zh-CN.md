@@ -6,7 +6,7 @@
 
 RTX 5090 上的延迟、单卡服务容量和开环精度见[验证结果](wall_oss_1_0_nano_validation.zh-CN.md)。
 
-在 CUDA 上使用低精度推理时，在下方的服务命令中加入 `--model-options '{"quantization":"mxfp8"}'`（或 `"nvfp4"`），或者向 `Policy` 传入 `quantization="mxfp8"`（或 `"nvfp4"`）。引擎读取同一份 checkpoint，在加载时量化视觉块和提示词投影层。动作阶段继续使用 BF16 计算组合。各阶段的选项、算子要求和验证方式见[模型设计](wall_oss_1_0_nano_design.zh-CN.md)（[MXFP8](wall_oss_1_0_nano_design.zh-CN.md#mxfp8)、[NVFP4](wall_oss_1_0_nano_design.zh-CN.md#nvfp4)）。
+在 CUDA 或昇腾 950DT 上使用低精度推理时，在下方的服务命令中加入 `--model-options '{"quantization":"mxfp8"}'`（CUDA SM120 也支持 `"nvfp4"`），或者向 `Policy` 传入 `quantization="mxfp8"`。引擎读取同一份 checkpoint，在加载时量化视觉块和提示词投影层。动作阶段继续使用 BF16 计算组合。各阶段的选项、算子要求和验证方式见[模型设计](wall_oss_1_0_nano_design.zh-CN.md)（[MXFP8](wall_oss_1_0_nano_design.zh-CN.md#mxfp8)、[NVFP4](wall_oss_1_0_nano_design.zh-CN.md#nvfp4)）。
 
 ## Checkpoint 要求
 

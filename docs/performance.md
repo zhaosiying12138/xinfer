@@ -42,11 +42,38 @@ Single-accelerator measurements for WALL-OSS-1.0-Nano from `benchmarks/performan
     <tr>
       <td>WALL-OSS-1.0-Nano</td>
       <td>BF16</td>
-      <td><a href="https://github.com/X-Square-Robot/xinfer/pull/33">Ascend 950DT</a></td>
+      <td>Ascend 950DT</td>
       <td>20.6 ms</td>
       <td>15</td>
-      <td>129 / 163 ms</td>
-      <td>83.9 req/s</td>
+      <td>129 / 164 ms</td>
+      <td>84.5 req/s</td>
+    </tr>
+    <tr>
+      <td>WALL-OSS-1.0-Nano</td>
+      <td>MXFP8 vision and prefill</td>
+      <td>Ascend 950DT</td>
+      <td>18.6 ms</td>
+      <td>19</td>
+      <td>117 / 151 ms</td>
+      <td>104.5 req/s</td>
+    </tr>
+    <tr>
+      <td>WALL-OSS-0.5</td>
+      <td>BF16</td>
+      <td>Ascend 950DT</td>
+      <td>40.0 ms</td>
+      <td>5</td>
+      <td>113 / 132 ms</td>
+      <td>30.7 req/s</td>
+    </tr>
+    <tr>
+      <td>WALL-OSS-0.5</td>
+      <td>MXFP8 vision and prefill</td>
+      <td>Ascend 950DT</td>
+      <td>30.1 ms</td>
+      <td>7</td>
+      <td>95 / 111 ms</td>
+      <td>42.9 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-1.0-Nano</td>
@@ -80,4 +107,4 @@ The BF16 fleet figures are from the November 13 run on SM120 kernel revision `73
 
 ## Ascend 950DT
 
-Public build artifacts for this BF16 measurement are **TBD**. See the [Ascend guide](ascend950dt.md) for in-tree kernel build, device setup and operator configuration.
+Measured on Ascend 950DT (`ascend950dt9582`, CANN 9.2.0 runtime, PyTorch 2.10.0 with TorchNPU and `xinfer_kernels_ascend.so`) with the recipes under [examples/ascend/](../examples/ascend/) and [xinfer/tuned/](../xinfer/tuned/). Single-request P50 figures in the table use NPU DVPP decoding and resizing (`image_preprocess_device="gpu"`); with CPU image preprocessing, single-request P50 is 36.0 ms (BF16) and 33.2 ms (MXFP8) for WALL-OSS-1.0-Nano, and 41.6 ms (BF16) and 31.4 ms (MXFP8) for WALL-OSS-0.5. Closed-loop capacity runs use CPU image preprocessing and synthetic RTC observations over 8 rounds of 80 requests per robot (first 20 excluded). See the [Ascend guide](ascend950dt.md) for build and recipe details.

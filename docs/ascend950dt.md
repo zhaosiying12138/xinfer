@@ -37,9 +37,13 @@ cmake -S xinfer/ops/backends/ascend/src -B build/kernels-ascend \
   -DXINFER_CANN_RUNTIME="$CANN_ROOT" \
   -DXINFER_BISHENG_HOME="$CANN_ROOT"
 cmake --build build/kernels-ascend --parallel "${BUILD_JOBS:-4}"
+cmake -S xinfer/src -B build/host-ext -DPython_EXECUTABLE="$(command -v python)"
+cmake --build build/host-ext --parallel "${BUILD_JOBS:-4}"
+cmake -S xinfer/platforms/src -B build/platforms-ext -DPython_EXECUTABLE="$(command -v python)"
+cmake --build build/platforms-ext --parallel "${BUILD_JOBS:-4}"
 ```
 
-The build writes `xinfer_kernels_ascend.so` beside the Python backend. The loader records the library's SHA-256 and supported SoC in operator-selection metadata.
+The kernel build writes `xinfer_kernels_ascend.so` beside the Python backend, while the two optional host CMake builds place GIL-releasing CPU helpers (`_wirefast`, `_preparefast`) under `xinfer/` and the CANN DVPP helper (`_aclfast`) under `xinfer/platforms/`. The loader records the kernel library's SHA-256 and supported SoC in operator-selection metadata.
 
 | Variable | Meaning |
 |---|---|
@@ -53,11 +57,11 @@ An absent implicit library leaves native operators unregistered, so their next a
 ```bash
 source examples/ascend/wall_oss_0_5.env
 xinfer-serve --model wall-oss-0.5 --checkpoint /path/to/checkpoint --device npu:0 \
-  --model-options "$ASCEND_MODEL_OPTIONS" --op-backends "$ASCEND_OP_BACKENDS" \
+  --model-options "$ASCEND_MODEL_OPTIONS" \
   --warmup flow.msgpack rtc.msgpack --port 33985
 ```
 
-For WALL-OSS-1.0-Nano, source [wall_oss_1_0_nano.env](../examples/ascend/wall_oss_1_0_nano.env) and use `--model wall-oss-1.0-nano` with its checkpoint and requests. Both recipes use BF16 and CPU image processing. WALL-OSS-1.0-Nano uses the shared RTC gripper limit of 5.0. Stage graphs capture during warmup. Use `--resolved-config FILE` to inspect selected operators and service settings. In-tree operators report `ascend:kernels`; selection does not prove native coverage for every call shape.
+In-tree native operators (`ascend:kernels`), native MXFP8 operators (`ascend:torch_npu`), kernel fastpaths, and bundled tuned tables select automatically by default without `--op-backends` or environment flags. For WALL-OSS-1.0-Nano, source [wall_oss_1_0_nano.env](../examples/ascend/wall_oss_1_0_nano.env) and use `--model wall-oss-1.0-nano` with its checkpoint and requests. Both BF16 recipes pass `"image_preprocess_device":"gpu"` via `ASCEND_MODEL_OPTIONS` to enable DVPP device image processing on `xinfer-serve`. WALL-OSS-1.0-Nano uses the shared RTC gripper limit of 5.0. Stage graphs capture during warmup. Use `--resolved-config FILE` to inspect selected operators and service settings. In-tree operators report `ascend:kernels`; selection does not prove native coverage for every call shape.
 
 The official TorchNPU implementations remain opt-in. For example, `--op-backends gemm_epilogue=ascend:npu_linear` selects the official linear implementation for that operator.
 
@@ -101,7 +105,7 @@ Use the shared [benchmark protocol](benchmark.md#performance-table) with the sam
 source examples/ascend/wall_oss_0_5.env
 python benchmarks/performance.py --name "WALL-OSS-0.5 · BF16 · Ascend 950DT" \
   --model wall-oss-0.5 --checkpoint /path/to/checkpoint --device npu:0 \
-  --model-options "$ASCEND_MODEL_OPTIONS" --op-backends "$ASCEND_OP_BACKENDS" \
+  --model-options "$ASCEND_MODEL_OPTIONS" \
   --latency-requests flow.msgpack rtc.msgpack --warmup flow.msgpack rtc.msgpack \
   --robots 3 4 5 --out artifacts/perf-wall-oss-0-5-ascend
 ```
@@ -122,5 +126,5 @@ Run the [precision gate](precision.md) and [benchmarks](benchmark.md), recording
 composition, operator selection, image path, checkpoint identity and graph counters. Keep accelerator traces
 and experiments outside the inference package. Measure request latency and robot capacity without a profiler.
 Select the NPU with `benchmarks/performance.py --device npu:0`; put image settings in its existing
-`--model-options`. For isolated backend or eager comparisons, use the existing options of `Policy` or
+`--model-options` (when omitted, `benchmarks/performance.py` defaults `request_latency.py` to `"image_preprocess_device":"cpu"` on `npu`, whereas `$ASCEND_MODEL_OPTIONS` passes `"gpu"` for DVPP). For MXFP8 recipes, source [wall_oss_0_5_mxfp8.env](../examples/ascend/wall_oss_0_5_mxfp8.env) or [wall_oss_1_0_nano_mxfp8.env](../examples/ascend/wall_oss_1_0_nano_mxfp8.env). For isolated backend or eager comparisons, use the existing options of `Policy` or
 `xinfer-serve`.

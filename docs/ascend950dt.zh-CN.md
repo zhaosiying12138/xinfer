@@ -34,9 +34,13 @@ cmake -S xinfer/ops/backends/ascend/src -B build/kernels-ascend \
   -DXINFER_CANN_RUNTIME="$CANN_ROOT" \
   -DXINFER_BISHENG_HOME="$CANN_ROOT"
 cmake --build build/kernels-ascend --parallel "${BUILD_JOBS:-4}"
+cmake -S xinfer/src -B build/host-ext -DPython_EXECUTABLE="$(command -v python)"
+cmake --build build/host-ext --parallel "${BUILD_JOBS:-4}"
+cmake -S xinfer/platforms/src -B build/platforms-ext -DPython_EXECUTABLE="$(command -v python)"
+cmake --build build/platforms-ext --parallel "${BUILD_JOBS:-4}"
 ```
 
-`xinfer_kernels_ascend.so` 生成在 Python 后端目录中。加载器在算子选择元数据中记录动态库的 SHA-256 和支持的 SoC。
+算子构建将 `xinfer_kernels_ascend.so` 生成在 Python 后端目录中；两个可选的 host CMake 构建分别将释放 GIL 的通用 CPU 扩展（`_wirefast`、`_preparefast`）生成在 `xinfer/` 下、将昇腾 CANN DVPP 扩展（`_aclfast`）生成在 `xinfer/platforms/` 下。加载器在算子选择元数据中记录算子动态库的 SHA-256 和支持的 SoC。
 
 | 环境变量 | 含义 |
 |---|---|
@@ -50,11 +54,11 @@ cmake --build build/kernels-ascend --parallel "${BUILD_JOBS:-4}"
 ```bash
 source examples/ascend/wall_oss_0_5.env
 xinfer-serve --model wall-oss-0.5 --checkpoint /path/to/checkpoint --device npu:0 \
-  --model-options "$ASCEND_MODEL_OPTIONS" --op-backends "$ASCEND_OP_BACKENDS" \
+  --model-options "$ASCEND_MODEL_OPTIONS" \
   --warmup flow.msgpack rtc.msgpack --port 33985
 ```
 
-对于 WALL-OSS-1.0-Nano，加载 [wall_oss_1_0_nano.env](../examples/ascend/wall_oss_1_0_nano.env)，使用 `--model wall-oss-1.0-nano` 及其 checkpoint 和请求。两个配方均使用 BF16 和 CPU 图像处理。WALL-OSS-1.0-Nano 使用共享的 RTC 夹爪限值 5.0。阶段图在预热期间捕获。用 `--resolved-config FILE` 检查选中的算子和服务设置。仓内算子显示为 `ascend:kernels`；选择结果不代表每种调用形状都使用原生算子。
+仓内原生算子（`ascend:kernels`）、原生 MXFP8 算子（`ascend:torch_npu`）、各算子快速路径以及内置调优配置默认自动选中并开启，无需传入 `--op-backends` 或额外环境变量。对于 WALL-OSS-1.0-Nano，加载 [wall_oss_1_0_nano.env](../examples/ascend/wall_oss_1_0_nano.env)，使用 `--model wall-oss-1.0-nano` 及其 checkpoint 和请求。两个 BF16 配方均通过 `ASCEND_MODEL_OPTIONS` 为 `xinfer-serve` 传入 `"image_preprocess_device":"gpu"` 以启用 DVPP 设备侧图像处理。WALL-OSS-1.0-Nano 使用共享的 RTC 夹爪限值 5.0。阶段图在预热期间捕获。用 `--resolved-config FILE` 检查选中的算子和服务设置。仓内算子显示为 `ascend:kernels`；选择结果不代表每种调用形状都使用原生算子。
 
 TorchNPU 官方实现仍需显式选择。例如，`--op-backends gemm_epilogue=ascend:npu_linear` 为该算子选择官方线性实现。
 
@@ -94,7 +98,7 @@ post7 的 `ExternalStream` 包装不能替代通道流：其文档明确限制�
 source examples/ascend/wall_oss_0_5.env
 python benchmarks/performance.py --name "WALL-OSS-0.5 · BF16 · Ascend 950DT" \
   --model wall-oss-0.5 --checkpoint /path/to/checkpoint --device npu:0 \
-  --model-options "$ASCEND_MODEL_OPTIONS" --op-backends "$ASCEND_OP_BACKENDS" \
+  --model-options "$ASCEND_MODEL_OPTIONS" \
   --latency-requests flow.msgpack rtc.msgpack --warmup flow.msgpack rtc.msgpack \
   --robots 3 4 5 --out artifacts/perf-wall-oss-0-5-ascend
 ```
@@ -114,5 +118,5 @@ XINFER_ASCEND_KERNELS=0 pytest -q tests/ascend
 运行[精度门禁](precision.zh-CN.md)和[基准测试](benchmark.zh-CN.md)，记录源码和动态库
 身份、计算组合、算子选择、图像路径、checkpoint 身份与图计数。加速器 trace 和实验保留在推理包之外。
 测量请求延迟和机器人容量时关闭 profiler。通过 `benchmarks/performance.py --device npu:0` 选择 NPU；
-图像设置放入原有的 `--model-options`。单独比较算子后端或 eager 执行时，使用 `Policy` 或
+图像设置放入原有的 `--model-options`（未显式传入时，`benchmarks/performance.py` 在 `npu` 上默认向 `request_latency.py` 传入 `"image_preprocess_device":"cpu"`，而 `$ASCEND_MODEL_OPTIONS` 传入 `"gpu"` 以启用 DVPP）。MXFP8 配方请加载 [wall_oss_0_5_mxfp8.env](../examples/ascend/wall_oss_0_5_mxfp8.env) 或 [wall_oss_1_0_nano_mxfp8.env](../examples/ascend/wall_oss_1_0_nano_mxfp8.env)。单独比较算子后端或 eager 执行时，使用 `Policy` 或
 `xinfer-serve` 的现有选项。

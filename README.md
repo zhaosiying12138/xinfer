@@ -77,7 +77,7 @@ finally:
 | Model | Model ID | Precision | Real-time chunking | Guide |
 |---|---|---|---|---|
 | WALL-OSS-1.0-Nano | `wall-oss-1.0-nano` | BF16; optional MXFP8 or NVFP4 for vision and prefill (action stays BF16) | Supported | [Setup and inputs](docs/models/wall_oss_1_0_nano.md) |
-| WALL-OSS-0.5 | `wall-oss-0.5` | BF16 | Supported | [Setup and inputs](docs/models/wall_oss_0_5.md) |
+| WALL-OSS-0.5 | `wall-oss-0.5` | BF16; optional MXFP8 for vision and prefill (action stays BF16) | Supported | [Setup and inputs](docs/models/wall_oss_0_5.md) |
 
 WALL-OSS-0.5 requires the [internal checkpoint layout](docs/models/wall_oss_0_5.md#requirements).
 
@@ -134,8 +134,35 @@ Single-accelerator measurements from `benchmarks/performance.py` using the produ
       <td>Ascend 950DT</td>
       <td>20.6 ms</td>
       <td>15</td>
-      <td>129 / 163 ms</td>
-      <td>83.9 req/s</td>
+      <td>129 / 164 ms</td>
+      <td>84.5 req/s</td>
+    </tr>
+    <tr>
+      <td>WALL-OSS-1.0-Nano</td>
+      <td>MXFP8 vision and prefill</td>
+      <td>Ascend 950DT</td>
+      <td>18.6 ms</td>
+      <td>19</td>
+      <td>117 / 151 ms</td>
+      <td>104.5 req/s</td>
+    </tr>
+    <tr>
+      <td>WALL-OSS-0.5</td>
+      <td>BF16</td>
+      <td>Ascend 950DT</td>
+      <td>40.0 ms</td>
+      <td>5</td>
+      <td>113 / 132 ms</td>
+      <td>30.7 req/s</td>
+    </tr>
+    <tr>
+      <td>WALL-OSS-0.5</td>
+      <td>MXFP8 vision and prefill</td>
+      <td>Ascend 950DT</td>
+      <td>30.1 ms</td>
+      <td>7</td>
+      <td>95 / 111 ms</td>
+      <td>42.9 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-1.0-Nano</td>

@@ -6,7 +6,7 @@ Use the model ID `wall-oss-1.0-nano` to serve a BF16 WALL-OSS-1.0-Nano checkpoin
 
 See the [validation results](wall_oss_1_0_nano_validation.md) for latency, single-GPU capacity and open-loop accuracy on the RTX 5090.
 
-For lower-precision inference on CUDA, add `--model-options '{"quantization":"mxfp8"}'` (or `"nvfp4"`) to the serving command below, or pass `quantization="mxfp8"` (or `"nvfp4"`) to `Policy`. This uses the same checkpoint and quantizes the vision blocks and prompt projections at load time. The action stage retains its BF16 composition. See the [model design](wall_oss_1_0_nano_design.md) ([MXFP8](wall_oss_1_0_nano_design.md#mxfp8), [NVFP4](wall_oss_1_0_nano_design.md#nvfp4)) for stage selection, operator requirements and validation.
+For lower-precision inference on CUDA or Ascend 950DT, add `--model-options '{"quantization":"mxfp8"}'` (or `"nvfp4"` on CUDA SM120) to the serving command below, or pass `quantization="mxfp8"` to `Policy`. This uses the same checkpoint and quantizes the vision blocks and prompt projections at load time. The action stage retains its BF16 composition. See the [model design](wall_oss_1_0_nano_design.md) ([MXFP8](wall_oss_1_0_nano_design.md#mxfp8), [NVFP4](wall_oss_1_0_nano_design.md#nvfp4)) for stage selection, operator requirements and validation.
 
 ## Checkpoint requirements
 

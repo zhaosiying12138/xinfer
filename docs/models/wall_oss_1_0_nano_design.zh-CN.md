@@ -24,7 +24,7 @@ WALL-OSS-1.0-Nano 包含 Qwen3.5 主干和基于流匹配的动作专家。每�
 | 预填充 | 提示词全注意力、DeltaNet 和 MLP 的投影使用 MXFP8 操作数。提示词 KV 缓存保留 BF16。 |
 | 动作 | 动作专家读取提示词 KV 缓存，保留原有计算方式。 |
 
-只量化预填充时，向 `Policy` 传入 `quantization={"groups":{"prefill":"mxfp8"}}`。只量化视觉时使用 `vision` 分组。该预设要求 `numerics="optimized"`，原生路径需要 SM120 和包含 MXFP8 GEMM 及量化归一化算子的 xcompute 构建。xcompute 按各投影的尺寸选择专用或通用的块缩放 kernel。其他设备和较早的构建使用 PyTorch MXFP8 算子。可用 `Policy.describe()["ops"]` 查看 `mxfp8_gemm_epilogue`、`mxfp8_gemm_glu_quantize` 等算子的实际选择。E4M3 数值和缩放布局见[量化指南](../quantization.zh-CN.md)。
+只量化预填充时，向 `Policy` 传入 `quantization={"groups":{"prefill":"mxfp8"}}`。只量化视觉时使用 `vision` 分组。该预设要求 `numerics="optimized"`。在 CUDA 上，原生路径需要 SM120 和包含 MXFP8 GEMM 及量化归一化算子的 xcompute 构建，xcompute 按各投影的尺寸选择专用或通用的块缩放 kernel。在昇腾 950DT（`ascend950dt9582`）上，原生路径使用 CANN / TorchNPU MXFP8 算子（`npu_dynamic_mx_quant`、`npu_rms_norm_dynamic_mx_quant`、`npu_add_rms_norm_dynamic_mx_quant`、`npu_swiglu_mx_quant`、`npu_quant_matmul`）以及仓内旋转位置编码与归一化 kernel。其他设备和较早的构建使用 PyTorch MXFP8 算子。可用 `Policy.describe()["ops"]` 查看 `mxfp8_gemm_epilogue`、`mxfp8_gemm_glu_quantize` 等算子的实际选择。E4M3 数值和缩放布局见[量化指南](../quantization.zh-CN.md)。
 
 ## NVFP4
 
