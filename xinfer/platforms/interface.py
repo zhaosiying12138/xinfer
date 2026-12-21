@@ -53,6 +53,19 @@ class PlatformCapabilities:
     stream_priority_range: tuple[int, int] | None = None
     execution_model: Literal["cuda-lanes", "explicit-completion"] = "cuda-lanes"
 
+    def lower_stage_priority(self, tier: str = "normal") -> int:
+        """Lower a logical stage priority tier (``"high"`` | ``"normal"``) to a numeric stream priority.
+
+        Cross-platform (CUDA & Ascend): lowers ``"high"`` to ``-1`` clamped within
+        ``stream_priority_range`` when hardware stream priorities are supported (CUDA),
+        and safely returns ``0`` on platforms without stream priorities (Ascend NPU / CPU).
+        """
+        if not self.stream_priorities or self.stream_priority_range is None:
+            return 0
+        lo, hi = self.stream_priority_range
+        target = -1 if str(tier) == "high" else 0
+        return max(lo, min(hi, target))
+
 
 @dataclass(frozen=True)
 class Platform:

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from functools import partial
 import inspect
+import re
 from types import SimpleNamespace
 
 
@@ -95,3 +96,48 @@ def image_pipeline_for(decoder, resize_image, upload):
     from xinfer.platforms.npu_images import NpuImagePipeline
 
     return NpuImagePipeline(decoder, resize_image, upload)
+
+
+def device_properties_for(device) -> SimpleNamespace:
+    """Return normalized device properties (``name``, ``arch``, ``compute_units``, ``sm_count``).
+
+    Cross-platform (CUDA & Ascend): normalizes CUDA ``multi_processor_count`` / ``sm{major}{minor}``
+    and Ascend NPU ``cube_core_num`` / canonicalized chip architecture tag behind one query.
+    """
+    import torch
+
+    dev = torch.device(device)
+    if dev.type == "cuda":
+        idx = torch.cuda.current_device() if dev.index is None else dev.index
+        props = torch.cuda.get_device_properties(idx)
+        cu = int(props.multi_processor_count)
+        return SimpleNamespace(
+            name=str(props.name), arch=f"sm{props.major}{props.minor}",
+            compute_units=cu, sm_count=cu, total_memory=int(props.total_memory),
+        )
+    if dev.type == "npu":
+        mod = device_module_for(device)
+        idx = mod.current_device() if dev.index is None else dev.index
+        props = mod.get_device_properties(idx)
+        name = str(getattr(props, "name", "") or "Ascend")
+        arch = re.sub(r"[^a-z0-9]", "", name.lower()) or "ascend"
+        cu = int(getattr(props, "cube_core_num", None) or getattr(props, "multi_processor_count", None) or 0)
+        return SimpleNamespace(
+            name=name, arch=arch, compute_units=cu, sm_count=cu,
+            total_memory=int(getattr(props, "total_memory", 0) or 0),
+        )
+    return SimpleNamespace(name=str(device), arch="cpu", compute_units=0, sm_count=0, total_memory=0)
+
+
+def warm_clocks(device, *, iters: int = 100) -> None:
+    """Run a brief device GEMM warmup to stabilize accelerator clocks before microbenchmarking."""
+    mod = device_module_for(device)
+    if mod is None:
+        return
+    import torch
+
+    a = torch.randn((4096, 4096), device=device, dtype=torch.bfloat16)
+    b = torch.randn((4096, 4096), device=device, dtype=torch.bfloat16)
+    for _ in range(iters):
+        torch.mm(a, b)
+    mod.synchronize(device)
