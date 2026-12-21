@@ -241,6 +241,9 @@ class Engine:
                 for lane in self.lanes[stage]:
                     lane.copy_stream = self._device_module.Stream(device=platform.device)
         self._upload = self._device_module.Stream(device=platform.device) if self._device_module else None
+        # Cross-platform (CUDA & Ascend): pre-derive cached stage inputs (e.g. M-RoPE rotary tables)
+        # on the upload stream outside captured CUDA/NPU stage graphs; skipped only on pure CPU.
+        self._derive_stage_inputs = self._device_module is not None
 
         self.slots = SlotPool(config.max_running_requests)
         self._queues = {stage: deque() for stage in self.order}
@@ -542,8 +545,7 @@ class Engine:
             admitted = True
             try:
                 with stream_context, span("admit", request=request.id, robot=request.robot):
-                    request.inputs = {name: _to_device(value, self.platform.device)
-                                      for name, value in request.prepared.tensors.items()}
+                    request.inputs = self._upload_prepared(request)
                     if stream is not None:
                         request.inputs_ready = self._device_module.Event(enable_timing=self.stats_sink is not None)
                         request.inputs_ready.record(stream)
@@ -555,6 +557,19 @@ class Engine:
                 self._device_requests.put(request)
             else:
                 self._queue_for_first_stages(request)
+
+    def _upload_prepared(self, request: _Request) -> dict:
+        """Upload a prepared request's tensors and optionally derive cached stage inputs."""
+        inputs = {name: _to_device(value, self.platform.device)
+                  for name, value in request.prepared.tensors.items()}
+        request.inputs = inputs
+        if self._derive_stage_inputs:
+            hook = getattr(self.model, "derive_stage_inputs", None)
+            if callable(hook):
+                extra = hook(request.prepared.tensors, inputs)
+                if extra:
+                    inputs.update(extra)
+        return inputs
 
     def _queue_for_first_stages(self, request: _Request) -> None:
         """Append ``request`` to the queue of every stage without dependencies (engine thread)."""

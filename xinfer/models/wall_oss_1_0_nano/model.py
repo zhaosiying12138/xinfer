@@ -24,6 +24,7 @@ projection and time condition in FP32, the readout as a BF16 GEMM.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import math
 
 import torch
@@ -38,6 +39,8 @@ from xinfer.models.wall_oss_1_0_nano.optimized import OPTIMIZED_STAGE_OPS, Optim
 from xinfer.ops import active_ops
 
 TIME_EMBED_MAX_PERIOD = 10000.0
+
+_ROPE_TABLE_CACHE_MAX = 128
 
 
 class FlowHead(nn.Module):
@@ -168,6 +171,52 @@ class WallOSS10Nano(WallXQwen35):
         c = self.config
         return {"predict_action_norm": OutputSpec((batch.batch_size, c.action_horizon, c.action_dim), torch.float32)}
 
+    def derive_stage_inputs(self, cpu_tensors, dev_inputs):
+        """Pre-derive and cache M-RoPE rotary tables on the model's device before graph replay.
+
+        Cross-platform (CUDA & Ascend): invoked on the engine's upload stream before stage graph
+        replay so prefill and action graphs refresh cached FP32 ``(cos, sin)`` buffers directly
+        instead of re-executing the per-request rotary table construction chain inside every graph.
+        """
+        if self.numerics != "optimized":
+            return None
+        out = {}
+        for pos_name, tag in (("position_ids", ""), ("action_positions", "action_")):
+            pos_cpu = cpu_tensors.get(pos_name)
+            pos_dev = dev_inputs.get(pos_name)
+            if not torch.is_tensor(pos_cpu) or not torch.is_tensor(pos_dev) or pos_cpu.dim() != 3:
+                continue
+            if (pos_cpu.device.type != "cpu" or pos_dev.device != self.inv_freq.device
+                    or tuple(pos_dev.shape) != tuple(pos_cpu.shape)):
+                continue
+            pair = self._cached_rope_tables(pos_cpu, pos_dev)
+            out[tag + "rope_cos"], out[tag + "rope_sin"] = pair
+        return out or None
+
+    def _cached_rope_tables(self, positions_cpu, positions):
+        """Bounded LRU cache of compact FP32 rotary tables; invalidates on ``inv_freq`` change."""
+        version = None if self.inv_freq.is_inference() else self.inv_freq._version
+        if (getattr(self, "_rope_cache_frequency", None) is not self.inv_freq
+                or getattr(self, "_rope_cache_version", None) != version):
+            self._rope_table_cache = OrderedDict()
+            self._rope_cache_frequency = self.inv_freq
+            self._rope_cache_version = version
+        cache = self._rope_table_cache
+        m = self.config.model
+        half = m.rotary_dim // 2
+        key = (positions.device, positions_cpu.dtype, tuple(positions_cpu.shape),
+               positions_cpu.contiguous().numpy().tobytes(), half, tuple(m.mrope_section))
+        pair = cache.get(key)
+        if pair is not None:
+            cache.move_to_end(key)
+            return pair
+        cos, sin = text_rope_tables(self.inv_freq, positions, m.mrope_section)
+        pair = (cos[:, :, 0, :half].contiguous(), sin[:, :, 0, :half].contiguous())
+        if len(cache) >= _ROPE_TABLE_CACHE_MAX:
+            cache.popitem(last=False)
+        cache[key] = pair
+        return pair
+
     # ----------------------------------------------------------------- stages
     def denoise(self, batch):
         """Euler flow over the action rows with the prompt K/V reused (wall-x ``generate_flow_action``).
@@ -194,8 +243,19 @@ class WallOSS10Nano(WallXQwen35):
         x, c, m = batch.inputs, self.config, self.config.model
         kv = x["prompt_kv"]
         if self.numerics == "optimized":
-            cos, sin = text_rope_tables(self.inv_freq, x["action_positions"], m.mrope_section)
             half = m.rotary_dim // 2
+            # Prepared rotary tables skip rebuilding them inside the action graph.
+            rc = x["action_rope_cos"] if "action_rope_cos" in x else None
+            rs = x["action_rope_sin"] if "action_rope_sin" in x else None
+            if (torch.is_tensor(rc) and torch.is_tensor(rs)
+                    and rc.dtype == rs.dtype == torch.float32
+                    and rc.is_contiguous() and rs.is_contiguous()
+                    and tuple(rs.shape) == tuple(rc.shape)
+                    and tuple(rc.shape) == (kv.shape[2], c.action_horizon, half)
+                    and rc.device == kv.device and rs.device == kv.device):
+                self.action(x, kv, rc[0], rs[0], batch.out["predict_action_norm"])
+                return
+            cos, sin = text_rope_tables(self.inv_freq, x["action_positions"], m.mrope_section)
             self.action(x, kv, cos[0, :, 0, :half].contiguous(), sin[0, :, 0, :half].contiguous(),
                         batch.out["predict_action_norm"])
             return
