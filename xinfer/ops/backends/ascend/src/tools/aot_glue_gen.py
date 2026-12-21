@@ -70,7 +70,11 @@ _DIRECTORIES = {
     "gdn": ("gdrprep_bf16", "gdrapply_bf16", "gdrtailmix_bf16", "dconv4_c6144"),
     "denoise": ("denoise_input_embed", "denoise_fp32head_cube", "denoise_fp32head_prep"),
     "elem": ("qksq_c6144", "rawsq_r128", "quant_u8"),
+    "resample": ("aa_v_720_1280_128_224", "aa_h_720_1280_128_224",
+                 "aa_v_480_640_160_224", "aa_h_480_640_160_224"),
 }
+
+_ASSET_ABI = "aa"  # the fixed four-tensor form of the resample assets
 
 _HEADER = """\
 // The TVM-FFI faces of the {title} AOT kernels: per-kernel typed functions that marshal
@@ -104,8 +108,11 @@ def _parse(abi: str):
     return pointers, scalars
 
 
-def _face(kernel: str, abi: str) -> str:
-    pointers, scalars = _parse(abi)
+def _face(kernel: str, abi: str, asset: bool = False) -> str:
+    if asset:
+        pointers, scalars = ["in0", "in1", "in2", "in3"], []
+    else:
+        pointers, scalars = _parse(abi)
     cpp_params = "".join(f", TensorView {name}" for name in pointers)
     cpp_params += "".join(f", int64_t {name}" for name in scalars)
     c_params = "".join(", void*" for _ in pointers) + "".join(", int64_t" for _ in scalars)
@@ -141,14 +148,15 @@ def main() -> None:
     where = {kernel: directory
              for directory, kernels in _DIRECTORIES.items() for kernel in kernels}
     unknown = set(abis) - set(where)
-    missing = set(where) - set(abis)
+    missing = set(where) - set(abis) - set(_DIRECTORIES["resample"])
     if unknown or missing:
         raise SystemExit(f"table mismatch: unknown={sorted(unknown)} missing={sorted(missing)}")
 
     for directory, kernels in _DIRECTORIES.items():
         chunks = [_HEADER.format(title=directory, ns=directory)]
         for kernel in sorted(kernels):
-            chunks.append(_face(kernel, abis[kernel]))
+            asset = directory == "resample"
+            chunks.append(_face(kernel, abis.get(kernel, _ASSET_ABI), asset))
             chunks.append(f"TVM_FFI_DLL_EXPORT_TYPED_FUNC({kernel}, "
                           f"xinfer::aot::{directory}_glue::{kernel});\n\n")
         chunks.append(f"}}  // namespace xinfer::aot::{directory}_glue\n")

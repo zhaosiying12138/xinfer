@@ -125,6 +125,31 @@ xinfer_aot_module(gdn_layout gdn.gdn_layout_kernels gdrapply_bf16 gdrtailmix_bf1
 xinfer_aot_module(conv_gemm gdn.conv_gemm dconv4_c6144)
 xinfer_aot_module(square_cast elem.square_cast_kernels qksq_c6144 rawsq_r128 quant_u8)
 
+set(_AA_KERNELS aa_v_720_1280_128_224 aa_h_720_1280_128_224 aa_v_480_640_160_224 aa_h_480_640_160_224)
+set(_AA_OBJECTS "")
+foreach(_k IN LISTS _AA_KERNELS)
+  set(_source "${PROJECT_SOURCE_DIR}/resample/generated/${_k}.asc")
+  set(_compiled "${CMAKE_BINARY_DIR}/aa_compiled/${_k}.o")
+  set(_renamed "${CMAKE_BINARY_DIR}/aa_renamed/${_k}.o")
+  # Compile the original generated program directly, without rescheduling its DSL.
+  # Both the device kernel and host launcher are source in this translation unit.
+  add_custom_command(OUTPUT "${_renamed}"
+    BYPRODUCTS "${_compiled}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/aa_compiled"
+    COMMAND ${CMAKE_COMMAND} -E env
+      "BISHENG_HOME=${XINFER_BISHENG_HOME}"
+      "ASCEND_HOME_PATH=${XINFER_BISHENG_HOME}"
+      "ASCEND_TOOLKIT_HOME=${XINFER_BISHENG_HOME}"
+      "${XINFER_BISHENG_HOME}/bin/bisheng" -O2 -fPIC -std=c++20
+      -mllvm -cce-aicore-dcpreload-args=false
+      "--npu-arch=${XINFER_SOC_COMPILE_TARGET_${XINFER_ASCEND_SOC}}"
+      "-I${_TL_INCLUDE}" -Wl,--no-mmap-output-file -c "${_source}" -o "${_compiled}"
+    COMMAND /bin/bash ${PROJECT_SOURCE_DIR}/tools/aa-rename.sh "${_compiled}" "${_renamed}"
+    DEPENDS "${_source}" ${_TL_HEADERS} tools/aa-rename.sh
+    VERBATIM)
+  list(APPEND _AA_OBJECTS "${_renamed}")
+endforeach()
+
 set(XINFER_TORCH_ROOT "" CACHE PATH "The venv site-packages root carrying torch/ and torch_npu/ for the static bridges")
 if(NOT XINFER_TORCH_ROOT)
   execute_process(COMMAND "${Python_EXECUTABLE}" -c
@@ -156,7 +181,9 @@ set(KERNEL_${_SOC_UC}_SOURCES
   gdn/aot_glue.cc
   denoise/aot_glue.cc
   elem/aot_glue.cc
+  resample/aot_glue.cc
   ${_AOT_OBJECTS}
+  ${_AA_OBJECTS}
 )
 
 set(_SOC_COMPILABLE "")
