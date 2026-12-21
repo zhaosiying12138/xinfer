@@ -14,6 +14,7 @@ dependencies = [
     "numpy>=1.24",
     "torch>=2.4",
     "safetensors>=0.4",
+    "pyyaml>=6",
 ]
 
 [project.optional-dependencies]
@@ -74,9 +75,9 @@ license-files = ["LICENSE", "NOTICE"]
 "xinfer.ops.backends.rpu" = ["src/*", "src/**/*"]
 
 [tool.setuptools.package-data]
-xinfer = ["tuned/*/*.json", "ops/backends/cuda/xinfer_kernels.so", "ops/backends/ascend/xinfer_kernels_ascend.so",
-          "_wirefast*.so", "_preparefast*.so", "platforms/_aclfast*.so",
-          "ops/backends/ascend/src/third_party/tilelang/LICENSE"]
+xinfer = ["tuned/*/*.json", "config/realtime/*/*.yaml", "ops/backends/cuda/xinfer_kernels.so",
+          "ops/backends/ascend/xinfer_kernels_ascend.so", "_wirefast*.so", "_preparefast*.so",
+          "platforms/_aclfast*.so", "ops/backends/ascend/src/third_party/tilelang/LICENSE"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
