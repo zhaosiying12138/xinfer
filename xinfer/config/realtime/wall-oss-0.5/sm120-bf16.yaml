@@ -1,0 +1,115 @@
+# Hardware-calibrated RTOS DAG profile for wall-oss-0.5 (sm120-bf16)
+# Policy overrides omitted below are derived automatically by TaskDAG.
+schema_version: 1
+metadata:
+  model: wall-oss-0.5
+  arch: sm120
+  quantization: bf16
+  device_name: NVIDIA GeForce RTX 5090
+  sm_count: 170
+  measured:
+    method: benchmarks/rt_calibrate.py
+hardware_profile:
+  ingress_decode:
+    enabled: true
+    worker_threads: 4
+    max_batch_size: 4
+  stages:
+    vision:
+      stream_priority: 0
+      timings_ms:
+        1:
+          p50: 14.7619
+          p95: 14.7842
+          p99: 14.7878
+          mean: 14.7542
+          cv: 0.00181
+    prefill:
+      stream_priority: 0
+      timings_ms:
+        1:
+          p50: 21.7432
+          p95: 21.7593
+          p99: 21.7633
+          mean: 21.7247
+          cv: 0.00185
+    action:
+      stream_priority: -1
+      timings_ms:
+        1:
+          p50: 6.4591
+          p95: 6.4637
+          p99: 6.4659
+          mean: 6.4592
+          cv: 0.00042
+        2:
+          p50: 7.7945
+          p95: 7.8035
+          p99: 7.8109
+          mean: 7.7952
+          cv: 0.00064
+        3:
+          p50: 8.8603
+          p95: 8.8647
+          p99: 8.8877
+          mean: 8.8611
+          cv: 0.00074
+        4:
+          p50: 9.3437
+          p95: 9.3556
+          p99: 9.4522
+          mean: 9.3484
+          cv: 0.00299
+  interference_matrix:
+    vision||vision:
+      p50: 27.6024
+      p95: 27.6531
+      p99: 27.6597
+      alpha: 1.8698
+    vision||prefill:
+      p50: 29.1966
+      p95: 29.7898
+      p99: 29.8548
+      alpha: 1.9778
+    vision||action:
+      p50: 16.0055
+      p95: 16.1105
+      p99: 16.2194
+      alpha: 1.0842
+    prefill||vision:
+      p50: 41.6725
+      p95: 42.4535
+      p99: 42.4679
+      alpha: 1.9166
+    prefill||prefill:
+      p50: 42.1418
+      p95: 42.1811
+      p99: 42.4885
+      alpha: 1.9382
+    prefill||action:
+      p50: 27.15
+      p95: 27.6348
+      p99: 27.8586
+      alpha: 1.2487
+    action||vision:
+      p50: 14.1174
+      p95: 14.1661
+      p99: 14.176
+      alpha: 2.1857
+    action||prefill:
+      p50: 16.281
+      p95: 16.419
+      p99: 16.4222
+      alpha: 2.5206
+    action||action:
+      p50: 7.4942
+      p95: 7.508
+      p99: 8.1996
+      alpha: 1.1603
+policy:
+  default_budget_ms: 150.0
+  wire_headroom_ms: 2.5
+  ewma_alpha: 0.25
+  enable_auto_period_deadline: true
+  enable_blocking_guard: true
+  enable_wave_coalescing: true
