@@ -1,0 +1,123 @@
+schema_version: 1
+metadata:
+  model: wall-oss-1.0-nano
+  arch: ascend950dt9582
+  quantization: bf16
+  device_name: Ascend950DT_9582
+  compute_units: 32
+  sm_count: 32
+  measured:
+    method: benchmarks/rt_calibrate.py
+    timestamp_utc: '2026-12-20T06:13:46.454485+00:00'
+hardware_profile:
+  ingress_decode:
+    enabled: true
+    worker_threads: 4
+    max_batch_size: 4
+  stages:
+    vision:
+      priority_tier: normal
+      stream_priority: 0
+      timings_ms:
+        1:
+          p50: 4.479
+          p95: 4.4867
+          p99: 4.4884
+          mean: 4.4784
+          cv: 0.00126
+    prefill:
+      priority_tier: normal
+      stream_priority: 0
+      timings_ms:
+        1:
+          p50: 8.765
+          p95: 8.7727
+          p99: 8.7795
+          mean: 8.7652
+          cv: 0.00067
+    action:
+      priority_tier: high
+      stream_priority: 0
+      timings_ms:
+        1:
+          p50: 5.5392
+          p95: 5.5527
+          p99: 5.5568
+          mean: 5.5406
+          cv: 0.00115
+        2:
+          p50: 8.3385
+          p95: 8.3512
+          p99: 8.3567
+          mean: 8.3396
+          cv: 0.00091
+        3:
+          p50: 10.6095
+          p95: 10.6294
+          p99: 10.6301
+          mean: 10.6105
+          cv: 0.00092
+        4:
+          p50: 11.9554
+          p95: 11.973
+          p99: 11.9769
+          mean: 11.9543
+          cv: 0.00095
+  interference_matrix:
+    vision||vision:
+      p50: 6.7491
+      p95: 6.7655
+      p99: 6.7682
+      alpha: 1.5069
+    vision||prefill:
+      p50: 8.2838
+      p95: 8.3022
+      p99: 8.3051
+      alpha: 1.8495
+    vision||action:
+      p50: 5.671
+      p95: 5.7025
+      p99: 5.7031
+      alpha: 1.2661
+    prefill||vision:
+      p50: 11.1038
+      p95: 11.2927
+      p99: 11.3001
+      alpha: 1.2668
+    prefill||prefill:
+      p50: 13.4165
+      p95: 13.4328
+      p99: 13.4335
+      alpha: 1.5307
+    prefill||action:
+      p50: 10.191
+      p95: 10.2423
+      p99: 10.2649
+      alpha: 1.1627
+    action||vision:
+      p50: 11.4811
+      p95: 11.5584
+      p99: 11.5645
+      alpha: 2.0727
+    action||prefill:
+      p50: 15.1406
+      p95: 15.2295
+      p99: 15.2508
+      alpha: 2.7333
+    action||action:
+      p50: 7.7209
+      p95: 7.9411
+      p99: 7.9458
+      alpha: 1.3939
+policy:
+  default_budget_ms: 150.0
+  wire_headroom_ms: 2.5
+  ewma_alpha: 0.25
+  enable_auto_period_deadline: true
+  enable_blocking_guard: true
+  enable_wave_coalescing: true
+  coalesce_window_max_ms: 8.0
+  vertex_coalesce_ms:
+    action: 8.0
+  vertex_concurrency_caps:
+    action: 2
