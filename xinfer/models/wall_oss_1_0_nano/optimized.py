@@ -87,15 +87,14 @@ class OptimizedAction(nn.Module):
         """After loading, on the weights' device: the modulations of every step and norm, the step sizes on the
         host and the stacked input projection; then the FP32 projections are released.
 
-        Each step holds one FP32 view of shape ``[1, 3 * hidden]`` per norm.
-        The last step holds the modulation for pinned RTC rows.
+        ``modulations`` ``[steps + 1, norms, 1, 3·hidden]`` FP32: row ``k < steps`` holds every norm's modulation for
+        flow time ``t_k`` (the generated rows), row ``steps`` for flow time 1 (the pinned RTC rows).
         """
         head = self.flow_head
         times = self.times(head.w1.weight.device)
         conditions = head.condition(torch.cat((times[:-1], times.new_ones(1))))  # [steps + 1, cond] FP32
         mods = torch.stack([F.linear(conditions, p.weight, p.bias) for p in self.projections], dim=1)
-        mods = mods.unsqueeze(2).contiguous()
-        self.modulations = tuple(step.unbind(0) for step in mods.unbind(0))
+        self.modulations = mods[:, :, None].contiguous()
         self.host_steps = (times[1:] - times[:-1]).tolist()
         self.embed_weight = head.w1.weight[None].float().contiguous()
         del self.projections
@@ -117,6 +116,128 @@ class OptimizedAction(nn.Module):
         scope = getattr(self.ops.gated_kvcache_attention, "action_scope", nullcontext)
         with scope():
             return self._forward_inner(x, prompt_kv, cos, sin, out)
+
+    def forward_batch(self, x, prompt_kv, cos, sin, out):
+        """Run the existing action composition over a robot batch, preserving each RTC prefix."""
+        scope = getattr(self.ops.gated_kvcache_attention, "action_scope", nullcontext)
+        with scope():
+            return self._forward_batch_inner(x, prompt_kv, cos, sin, out)
+
+    def _forward_batch_inner(self, x, prompt_kv, cos, sin, out):
+        c, ops, m = self.config, self.ops, self.config.model
+        heads, kv_heads, d, eps = m.num_attention_heads, m.num_key_value_heads, m.head_dim, m.rms_norm_eps
+        noise, dof = x["noise"].to(torch.float32), x["dof_mask"].to(torch.float32)
+        rows, p = noise.shape[1], prompt_kv.shape[-2]
+        batch_size = prompt_kv.shape[2]
+        dof_mask = padding = None
+        if not x["dof_mask_all"]:
+            dof_mask, padding = dof, x["padding_action"].to(torch.float32) - noise
+        z = noise
+        pinned = prefix = None
+        if "rtc_actions" in x:
+            pinned = x["inference_delay"].reshape(-1).to(torch.int32)
+            prefix = x["rtc_actions"].to(torch.float32)
+            rr = torch.arange(rows, device=noise.device)
+            z = torch.where((rr[None, :] < pinned[:, None])[..., None], prefix, noise)
+        cache = torch.empty(
+            (*prompt_kv.shape[:-2], p + rows, prompt_kv.shape[-1]), dtype=prompt_kv.dtype, device=prompt_kv.device
+        )
+        cache[..., :p, :].copy_(prompt_kv)
+        flash_mask = torch.cat([column_ranges(x["action_mask"][b : b + 1]) for b in range(batch_size)], dim=0)
+        prefix_len = torch.full((batch_size,), p, dtype=torch.int32, device=noise.device)
+        full = m.full_attention_layers
+        mods_x = self.modulations.expand(-1, -1, batch_size, -1).contiguous()
+        pmods_x = self.modulations[c.num_steps].expand(-1, batch_size, -1).contiguous()
+
+        def mod(step, j, name="modulation"):
+            """The modulation arguments of norm ``j`` at ``step`` for the whole batch."""
+            if pinned is None:
+                return {name: mods_x[step, j]}
+            return {name: mods_x[step, j], f"pinned_{name}": pmods_x[j], "pinned_rows": pinned}
+
+        for step in range(c.num_steps):
+            h = ops.flow_input_embed(z, self.embed_weight, extra=dof)
+            branch = gate = None
+            for i, layer in enumerate(self.layers):
+                if i in full:
+                    if branch is None:
+                        normed, gate_in = ops.modulated_rms_norm(h, eps=eps, **mod(step, 2 * i))
+                    else:
+                        normed, gate_in, h = ops.gated_residual_modulated_rms_norm(
+                            h, branch, gate, eps=eps, **mod(step, 2 * i)
+                        )
+                    keys, vals = cache[full.index(i), 0], cache[full.index(i), 1]
+                    parts = [
+                        ops.qkv_norm_rope_kvcache(
+                            normed[b],
+                            layer.qkv,
+                            layer.q_norm,
+                            layer.k_norm,
+                            cos[b],
+                            sin[b],
+                            keys[b],
+                            vals[b],
+                            p,
+                            heads,
+                            kv_heads,
+                            d,
+                            eps,
+                        )
+                        for b in range(batch_size)
+                    ]
+                    if isinstance(parts[0], tuple):
+                        q_attn = torch.cat([part[0] for part in parts], dim=0)
+                        gate_rows = torch.cat([part[1] for part in parts], dim=0)
+                        o = ops.gated_kvcache_attention(
+                            q_attn.transpose(1, 2),
+                            keys.transpose(1, 2),
+                            vals.transpose(1, 2),
+                            prefix_len,
+                            p,
+                            gate_rows,
+                            flash_mask=flash_mask,
+                            scale=d ** -0.5,
+                        )
+                    else:
+                        packed = torch.stack(parts)
+                        o = ops.gated_kvcache_attention(
+                            packed[:, :, : heads * d].view(batch_size, rows, heads, d),
+                            keys.transpose(1, 2),
+                            vals.transpose(1, 2),
+                            prefix_len,
+                            p,
+                            packed[:, :, heads * d :],
+                            flash_mask=flash_mask,
+                            scale=d ** -0.5,
+                        )
+                    mixed = ops.gemm_epilogue(o.reshape(batch_size * rows, heads * d), layer.o_t.t()).view(
+                        batch_size, rows, -1
+                    )
+                    normed, gate, h = ops.gated_residual_modulated_rms_norm(
+                        h, mixed, gate_in, eps=eps, **mod(step, 2 * i + 1)
+                    )
+                elif branch is None:
+                    normed, gate_in = ops.modulated_rms_norm(h, eps=eps, **mod(step, 2 * i))
+                    normed, gate, h = ops.gated_residual_modulated_rms_norm(
+                        h, normed, gate_in, eps=eps, **mod(step, 2 * i + 1)
+                    )
+                else:
+                    gate = ops.identity_layer_norms_(
+                        h,
+                        branch,
+                        gate,
+                        eps=eps,
+                        **{**mod(step, 2 * i, "input_modulation"), **mod(step, 2 * i + 1, "post_modulation")},
+                    )
+                    normed = branch
+                hidden = ops.gemm_glu_epilogue(normed.reshape(batch_size * rows, -1), layer.gate_up)
+                branch = ops.gemm_epilogue(hidden, layer.down_t.t()).view(batch_size, rows, -1)
+            normed, _, h = ops.gated_residual_modulated_rms_norm(h, branch, gate, eps=eps, **mod(step, -1))
+            z = ops.flow_velocity_euler(
+                z, normed, self.flow_head.action_proj_back.weight, self.host_steps[step],
+                dof_mask, padding, pinned, prefix,
+            )
+        out.copy_(z)
 
     def _forward_inner(self, x, prompt_kv, cos, sin, out):
         c, ops, m = self.config, self.ops, self.config.model

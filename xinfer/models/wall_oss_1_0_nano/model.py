@@ -89,6 +89,7 @@ class WallOSS10Nano(WallXQwen35):
     action expert: ``FlowHead``, the action stage with RTC and the processing.
     """
 
+    batch_axes = {"action_positions": 1}
     config_class = WallOSS10NanoConfig
 
     @classmethod
@@ -159,12 +160,14 @@ class WallOSS10Nano(WallXQwen35):
             self.config.max_seq_length - self.config.action_horizon)}
 
     def capabilities(self) -> Capabilities:
-        """One request per dispatch in every stage; ``config.num_steps`` Euler steps."""
+        """One request by default; optimized action batching is selected explicitly."""
         stage_ops = self.stage_ops
         if self.numerics == "optimized":
             stage_ops = dict(OPTIMIZED_STAGE_OPS, vision=self.vision.stage_ops, prefill=self.prefill_stack.stage_ops)
-        return Capabilities(batch_sizes={"vision": (1,), "prefill": (1,), "action": (1,)},
-                            num_steps=self.config.num_steps, stage_ops=stage_ops)
+        batches = (1, 2, 4) if self.numerics == "optimized" else (1,)
+        return Capabilities(batch_sizes={"vision": (1,), "prefill": (1,), "action": batches},
+                            num_steps=self.config.num_steps, stage_ops=stage_ops,
+                            default_batch_sizes={"action": (1,)})
 
     def action_outputs(self, batch):
         """``predict_action_norm`` ``[B, H, D]`` FP32, the actions in normalized units."""
@@ -253,9 +256,16 @@ class WallOSS10Nano(WallXQwen35):
                     and tuple(rs.shape) == tuple(rc.shape)
                     and tuple(rc.shape) == (kv.shape[2], c.action_horizon, half)
                     and rc.device == kv.device and rs.device == kv.device):
-                self.action(x, kv, rc[0], rs[0], batch.out["predict_action_norm"])
+                if batch.batch_size > 1:
+                    self.action.forward_batch(x, kv, rc, rs, batch.out["predict_action_norm"])
+                else:
+                    self.action(x, kv, rc[0], rs[0], batch.out["predict_action_norm"])
                 return
             cos, sin = text_rope_tables(self.inv_freq, x["action_positions"], m.mrope_section)
+            if batch.batch_size > 1:
+                self.action.forward_batch(x, kv, cos[:, :, 0, :half].contiguous(),
+                                          sin[:, :, 0, :half].contiguous(), batch.out["predict_action_norm"])
+                return
             self.action(x, kv, cos[0, :, 0, :half].contiguous(), sin[0, :, 0, :half].contiguous(),
                         batch.out["predict_action_norm"])
             return
