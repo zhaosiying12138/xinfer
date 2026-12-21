@@ -27,9 +27,11 @@ limits differ.
 from __future__ import annotations
 
 import contextlib
+import gc
 import inspect
 import itertools
 import logging
+import os
 import queue
 import threading
 import time
@@ -46,6 +48,15 @@ from xinfer.engine.admission_upload import UploadBatcher
 from xinfer.engine.device_images import DeviceImageDecoder
 from xinfer.engine.executor import Lane, _to_device, allocate_outputs
 from xinfer.engine.cudagraph import CUDAGraphConfig, LaneCUDAGraphs, _ReadTracker, capture_batch_sizes, warmup_requests
+from xinfer.engine.scheduler import (
+    ActiveDispatch,
+    DispatchKernel,
+    RequestMeta,
+    ScheduleTrace,
+    TaskDAG,
+    TraceRecord,
+    build_scheduler,
+)
 from xinfer.engine.slots import PoolExhausted, SlotPool
 from xinfer.models.interface import DeviceImage, PreparedRequest, StageBatch, VLAModel
 from xinfer.observability.annotate import span
@@ -67,7 +78,7 @@ _FAILED_ENGINES = set()
 
 
 class _CompletionFence:
-    """A recorded event, or an explicitly unknown completion that never releases its storage."""
+    """Recorded event(s), or an explicitly unknown completion that never releases storage."""
 
     def __init__(self, engine, event=None):
         self.engine, self.event = engine, event
@@ -76,6 +87,9 @@ class _CompletionFence:
         if self.event is None:
             return False
         try:
+            if isinstance(self.event, (tuple, list)):
+                events = [e for e in self.event if e is not None]
+                return False if not events else all(e.query() for e in events)
             return self.event.query()
         except Exception as exc:  # no evidence that queued device work stopped reading
             self.event = None
@@ -108,6 +122,14 @@ class EngineConfig:
     cudagraphs: CUDAGraphConfig | None = None
     poll_interval_s: float = 0.0002
     stream_priorities: Mapping[str, int] = field(default_factory=dict)
+    scheduler: str = "fifo"
+    scheduler_config: str | None = None
+    scheduler_profile: str | None = None
+    default_budget_ms: float = 150.0
+    schedule_trace_out: str | None = None
+    scheduler_overrides: Mapping[str, Any] | None = None
+    model_name: str | None = None
+    quantization: str = "bf16"
 
 
 class AdmitError(RuntimeError):
@@ -153,9 +175,11 @@ class _Request:
     """
 
     __slots__ = ("id", "robot", "prepared", "future", "handle", "inputs", "inputs_ready", "events", "outputs",
-                 "dispatched", "submitted_at", "admitted_at", "ready_at", "timing", "upload_slab")
+                 "dispatched", "submitted_at", "admitted_at", "ready_at", "timing", "upload_slab",
+                 "budget_ms", "deadline_s", "priority_class", "meta")
 
-    def __init__(self, request_id, robot, prepared, future):
+    def __init__(self, request_id, robot, prepared, future, *, budget_ms: float = 150.0,
+                 deadline_s: float | None = None, priority_class: str = "normal", meta: RequestMeta | None = None):
         self.id, self.robot, self.prepared, self.future = request_id, robot, prepared, future
         self.handle = self.inputs = self.inputs_ready = None
         self.events: dict[str, Any] = {}
@@ -166,6 +190,10 @@ class _Request:
         self.ready_at = None
         self.timing: dict[str, tuple] = {}
         self.upload_slab = None  # pinned upload source held until this request completes
+        self.budget_ms = float(budget_ms)
+        self.deadline_s = self.submitted_at + self.budget_ms / 1000.0 if deadline_s is None else float(deadline_s)
+        self.priority_class = priority_class
+        self.meta = meta
 
 
 def _timing_event(lane):
@@ -271,11 +299,44 @@ class Engine:
         if config.cudagraphs is not None and not platform.capabilities.cudagraphs:
             raise RuntimeError(f"platform {platform.name} does not support graph capture")
         self._reads: dict[str, set[str]] = {}
+        self._is_realtime = str(config.scheduler).lower() != "fifo"
+        model_label = config.model_name or getattr(model, "name", type(model).__name__).lower()
+        cfg_path = config.scheduler_config if config.scheduler_config is not None else config.scheduler_profile
+        self._scheduler, self._dag = build_scheduler(
+            config.scheduler, stage_graph=self.stages, model_name=model_label, quantization=config.quantization,
+            arch=platform.capabilities.arch, config_path=cfg_path,
+            default_budget_ms=config.default_budget_ms, overrides=config.scheduler_overrides,
+            hw_stream_priorities=platform.capabilities.stream_priorities,
+        )
+        self._rt_kernel: DispatchKernel | None = None
+        if self._is_realtime:
+            self._dag = self._dag or TaskDAG(self.stages)
+            self._dag.bind_stage_graph(self.stages)
+            self._rt_kernel = DispatchKernel(self._dag)
+        trace_path = config.schedule_trace_out or os.environ.get("XINFER_SCHEDULE_TRACE_OUT") or None
+        self._trace = ScheduleTrace(trace_path, enabled=trace_path is not None)
+        self._in_warmup = self._in_engine_loop = self._gc_frozen = False
+        self._gpu_clock_anchor_ev: Any = None
+        self._gpu_clock_anchor_s: float = 0.0
+        prio_bounds = platform.capabilities.stream_priority_range or (0, 0)
+        sched_cfg = getattr(self._scheduler, "config", None)
+        rt_ser = bool(self._is_realtime and getattr(sched_cfg, "enable_serialization", True))
+
         self.lanes: dict[str, list[Lane]] = {}
         for stage in self.order:
+            n_lanes = config.lanes.get(stage, 2 if rt_ser else 1)
+            if stage in config.stream_priorities:
+                stage_prio = config.stream_priorities[stage]
+            elif self._is_realtime and self._dag is not None and platform.capabilities.stream_priorities:
+                tier_prio = platform.capabilities.lower_stage_priority(self._dag.priority_tier(stage))
+                dag_prio = self._dag.stream_priority(stage)
+                raw_prio = dag_prio if dag_prio != 0 else tier_prio
+                stage_prio = max(prio_bounds[0], min(prio_bounds[1], raw_prio))
+            else:
+                stage_prio = 0
             lanes = []
-            for i in range(config.lanes.get(stage, 1)):
-                lane = Lane(stage, i, platform, priority=config.stream_priorities.get(stage, 0))
+            for i in range(n_lanes):
+                lane = Lane(stage, i, platform, priority=stage_prio)
                 lane.event = None
                 if config.cudagraphs is not None:
                     lane.cudagraphs = LaneCUDAGraphs(model, lane.stream, platform.device, config.cudagraphs,
@@ -301,6 +362,8 @@ class Engine:
         self.slots = SlotPool(config.max_running_requests)
         self._queues = {stage: deque() for stage in self.order}
         self._waiting: deque[_Request] = deque()
+        self._pending_arrivals: list[RequestMeta] = []
+        self._pending_disconnects: list[tuple[str, float]] = []
         self._inflight: Counter = Counter()
         self._lock = threading.Lock()
         self._wake = threading.Condition(self._lock)
@@ -325,10 +388,12 @@ class Engine:
         self._device_requests: queue.Queue = queue.Queue()
         self._device_ready: list = []
         self._device_inflight = 0
+        hw_dec = self._dag.hardware.ingress_decode if self._dag is not None else None
+        self._rt_decode = bool(self._is_realtime and (hw_dec is None or hw_dec.enabled))
         # The entry point binds this handle only to this engine's processor. Frontend processes
-        # have no handle and continue decoding at admission.
+        # have no handle and continue decoding at admission; EDF ingress decode also defers to IngressHeap.
         self.image_prefetch = (image_prefetch.ImagePrefetch(self._device_requests)
-                               if platform.is_npu and self._device_stream is not None else None)
+                               if platform.is_npu and self._device_stream is not None and not self._rt_decode else None)
         self._device_thread = threading.Thread(target=self._device_images_loop, name="xinfer-device-images",
                                                daemon=True)
         if start:
@@ -345,7 +410,8 @@ class Engine:
         self._device_thread.start()
 
     # ------------------------------------------------------------- public
-    def submit(self, prepared: PreparedRequest, robot: Any = None) -> Future:
+    def submit(self, prepared: PreparedRequest, robot: Any = None, *,
+               arrival_s: float | None = None, budget_ms: float | None = None) -> Future:
         """Queue one request; the future resolves to its final outputs on the CPU.
 
         Thread-safe and non-blocking. A rejected request is reported through the future, which then already holds
@@ -374,9 +440,29 @@ class Engine:
                 future.set_exception(AdmitError("queue_full"))
             else:
                 self._inflight[robot] += 1
-                self._waiting.append(_Request(next(self._request_ids), robot, prepared, future))
+                req_id = next(self._request_ids)
+                now_s = time.perf_counter() if arrival_s is None else float(arrival_s)
+                eff_budget = float(self.config.default_budget_ms) if budget_ms is None else max(1.0, float(budget_ms))
+                dl_s = now_s + eff_budget / 1000.0
+                p_cls = self._scheduler.classify_budget(eff_budget)
+                meta = RequestMeta(req_id, None if robot is None else str(robot), now_s, eff_budget, dl_s,
+                                   explicit_budget=budget_ms is not None, priority_class=p_cls)
+                req = _Request(req_id, robot, prepared, future, budget_ms=eff_budget, deadline_s=dl_s,
+                               priority_class=p_cls, meta=meta)
+                self._waiting.append(req)
+                if self._is_realtime:
+                    self._pending_arrivals.append(meta)
                 self._wake.notify()
         return future
+
+    def disconnect_robot(self, robot: Any, *, disconnected_at: float | None = None) -> None:
+        """Evict per-robot periodic forecaster state when a robot disconnects."""
+        if not self._is_realtime or robot is None:
+            return
+        ts = time.perf_counter() if disconnected_at is None else float(disconnected_at)
+        with self._lock:
+            self._pending_disconnects.append((str(robot), ts))
+            self._wake.notify()
 
     def run(self, prepared: PreparedRequest) -> dict:
         """Submit one request and wait for it.
@@ -418,32 +504,53 @@ class Engine:
         started = time.perf_counter()
         graphs = self.config.cudagraphs is not None
         outputs, variants = [], 0
-        for prepared in requests:
-            results = [self.run(variant) for variant in warmup_requests(self.model, prepared)]
-            outputs.append(results[0])
-            variants += len(results)
-        if graphs:
-            capture_batch_sizes(self.lanes, self._batch_sizes, self._merge, device=self.platform.device)
-        for lanes in self.lanes.values():
-            for lane in lanes:
-                if lane.cudagraphs is not None:
-                    lane.cudagraphs.finish_warmup()
-        if graphs:
-            stats = self.cudagraph_stats()
-            logger.info("warmup: %d request variants in %.1f s; graphs kept %s, captured in %.1f s; device memory "
-                        "reserved %.2f GiB", variants, time.perf_counter() - started,
-                        {stage: counters["graphs"] for stage, counters in stats.items()},
-                        sum(counters["capture_ms"] for counters in stats.values()) / 1000,
-                        self._device_module.memory_reserved(self.platform.device) / 2 ** 30)
-        self._capture_image_graphs()
-        return outputs
+        self._in_warmup = True
+        try:
+            for prepared in requests:
+                results = [self.run(variant) for variant in warmup_requests(self.model, prepared)]
+                outputs.append(results[0])
+                variants += len(results)
+            if graphs:
+                capture_batch_sizes(self.lanes, self._batch_sizes, self._merge, device=self.platform.device)
+            for lanes in self.lanes.values():
+                for lane in lanes:
+                    if lane.cudagraphs is not None:
+                        lane.cudagraphs.finish_warmup()
+            if graphs:
+                stats = self.cudagraph_stats()
+                logger.info("warmup: %d request variants in %.1f s; graphs kept %s, captured in %.1f s; device memory "
+                            "reserved %.2f GiB", variants, time.perf_counter() - started,
+                            {stage: counters["graphs"] for stage, counters in stats.items()},
+                            sum(counters["capture_ms"] for counters in stats.values()) / 1000,
+                            self._device_module.memory_reserved(self.platform.device) / 2 ** 30)
+            self._capture_image_graphs()
+            sched_cfg = getattr(self._scheduler, "config", None)
+            if self._is_realtime and getattr(sched_cfg, "enable_gc_freeze", True) and hasattr(gc, "freeze"):
+                gc.collect()
+                gc.freeze()
+                self._gc_frozen = True
+            has_device_clock = self._device_module is not None and (self.platform.is_cuda or self.platform.is_npu)
+            if self._trace.enabled and has_device_clock:
+                self._device_module.synchronize(self.platform.device)
+                anchor_s = self._upload or (self.lanes[self.order[0]][0].stream if self.order else None)
+                if anchor_s is not None:
+                    ev = self._device_module.Event(enable_timing=True)
+                    ev.record(anchor_s)
+                    ev.synchronize()
+                    self._gpu_clock_anchor_ev, self._gpu_clock_anchor_s = ev, time.perf_counter()
+            return outputs
+        finally:
+            self._in_warmup = False
 
     def _capture_image_graphs(self) -> None:
         """Capture the graphs of the device-image post-decode chain, if the thread is up."""
         if self.config.cudagraphs is None or self._device_stream is None:
             return
         done = _CaptureImageGraphs()
-        self._device_requests.put(done)
+        if self._rt_decode and self._rt_kernel is not None:
+            self._rt_kernel.ingress.push(float("-inf"), -1, done)
+        else:
+            self._device_requests.put(done)
         if not done.done.wait(timeout=300):
             error = TimeoutError("device image graph capture did not finish within 300 s")
             self._fail_device(error)
@@ -515,7 +622,10 @@ class Engine:
             self._completions.put(None)
             self._completer.join()
         if self._device_thread.is_alive():
-            self._device_requests.put(None)
+            if self._rt_decode and self._rt_kernel is not None:
+                self._rt_kernel.ingress.close()
+            else:
+                self._device_requests.put(None)
             self._device_thread.join()
         try:
             if self._device_module is not None:
@@ -532,15 +642,21 @@ class Engine:
             _FAILED_ENGINES.add(self)
             raise
         _FAILED_ENGINES.discard(self)
+        if self._is_realtime:
+            self._drain_rt_bookkeeping()
+        if self._trace.enabled:
+            self._trace.flush()
         for lanes in self.lanes.values():
             for lane in lanes:
                 lane.cudagraphs = None
         self._uncertain_keepalive.clear()
         self.slots = SlotPool(self.config.max_running_requests)
         self._upload_batcher = None
+        if self._gc_frozen and hasattr(gc, "unfreeze"):
+            gc.unfreeze()
+            self._gc_frozen = False
+        self._gpu_clock_anchor_ev = None
         if self.platform.is_cuda:
-            import gc
-
             gc.collect()
             torch.cuda.empty_cache()
         elif self.platform.is_npu:
@@ -566,18 +682,206 @@ class Engine:
         their slots) wake it, and the timeout lets it poll the busy lanes' events.
         """
         self._bind_device()
-        while True:
+        self._in_engine_loop = True
+        try:
+            with torch.inference_mode():
+                while True:
+                    try:
+                        progressed = self._step_realtime() if self._is_realtime else self._step()
+                    except Exception:  # noqa: BLE001 - keep serving; the failing batch got the error
+                        logger.exception("engine step failed")
+                        progressed = True
+                    with self._lock:
+                        drained_rt = self._rt_kernel is None or self._rt_kernel.is_drained()
+                        if (self._stopping and not self._waiting and not self._device_inflight
+                                and not any(self._queues.values()) and drained_rt):
+                            return
+                        if not progressed:
+                            if self._is_realtime and self._rt_kernel is not None:
+                                now_s = time.perf_counter()
+                                wait_s = self._rt_kernel.wakeup.compute_timeout_s(
+                                    now_s, self.config.poll_interval_s, self._rt_kernel.ledger,
+                                    self._scheduler.next_wakeup_hint_s(now_s),
+                                    has_admitted=bool(self._admitted), has_pending=self._rt_kernel.runq.has_pending(),
+                                )
+                            else:
+                                wait_s = self.config.poll_interval_s
+                            self._wake.wait(timeout=wait_s)
+        finally:
+            self._in_engine_loop = False
+
+    def _drain_rt_bookkeeping(self) -> None:
+        if self._rt_kernel is None:
+            return
+        with self._lock:
+            arrivals, self._pending_arrivals = self._pending_arrivals, []
+            disconnects, self._pending_disconnects = self._pending_disconnects, []
+            completions = list(self._rt_kernel.pending_completions)
+            self._rt_kernel.pending_completions.clear()
+        for robot, _ in disconnects:
+            self._scheduler.record_disconnect(robot)
+        completed_ids = {cid for cid, _, _ in completions}
+        for meta in arrivals:
+            if not self._in_warmup:
+                self._scheduler.record_arrival(meta, meta.arrival_s)
+                if self._trace.enabled:
+                    self._trace.record(TraceRecord("arrive", meta.arrival_s, meta.request_id, robot=meta.robot,
+                                                   deadline_s=meta.deadline_s, reason=meta.priority_class,
+                                                   extra={"budget_ms": meta.budget_ms}))
+            if meta.request_id not in completed_ids:
+                self._rt_kernel.active_metas[meta.request_id] = meta
+        for req_id, finish_s, e2e_ms in completions:
+            meta = self._rt_kernel.active_metas.pop(req_id, None)
+            if meta is not None and not self._in_warmup:
+                self._scheduler.record_completion(meta, finish_s)
+                if self._trace.enabled:
+                    self._trace.record(TraceRecord("complete", finish_s, req_id, robot=meta.robot,
+                                                   gpu_duration_ms=e2e_ms, deadline_s=meta.deadline_s,
+                                                   slack_ms=(meta.deadline_s - finish_s) * 1000.0))
+
+    def _compatible_batch(self, stage: str, req_a: _Request, req_b: _Request) -> bool:
+        if req_a.future.cancelled() or req_b.future.cancelled():
+            return False
+        try:
+            key_a = self._batch_key(stage, self._stage_inputs(stage, req_a))
+            return key_a is not None and self._batch_key(stage, self._stage_inputs(stage, req_b)) == key_a
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _step_realtime(self) -> bool:
+        """RTOS dispatch step: reclaim completed dispatches, promote ready vertices, invoke policy."""
+        assert self._rt_kernel is not None and self._dag is not None
+        if self._device_error is not None:
+            self._queue_device_ready()
+            return self._fail_pending_device_requests()
+        if self._upload_batcher is not None:
+            self._upload_batcher.poll()
+        kernel, dag = self._rt_kernel, self._dag
+        self._drain_rt_bookkeeping()
+        progressed = self._admit_requests()
+        progressed = self._queue_device_ready() or progressed
+
+        now_s = time.perf_counter()
+        has_dev_events = self._device_module is not None and (self.platform.is_cuda or self.platform.is_npu)
+        for entry in kernel.ledger.pop_completed(now_s, dag):
+            act, lane, batch = entry.dispatch, entry.lane, entry.batch or []
+            if lane is not None and lane.event is not None:
+                kernel.last_stream_events[act.stream_id] = lane.event
+                lane.event = None
+            began, ended = entry.began_ev, entry.ended_ev
             try:
-                progressed = self._step()
-            except Exception:  # noqa: BLE001 - keep serving; the failing batch got the error
-                logger.exception("engine step failed")
+                dur_ms = (
+                    float(began.elapsed_time(ended)) if (has_dev_events and began is not None and ended is not None)
+                    else (float(ended) - float(began)) * 1000.0 if (began is not None and ended is not None)
+                    else (now_s - act.start_s) * 1000.0
+                )
+            except (RuntimeError, ValueError, NotImplementedError):
+                dur_ms = (now_s - act.start_s) * 1000.0
+            caps_after = lane.cudagraphs.stats["captures_after_warmup"] if (lane and lane.cudagraphs) else 0
+            if not self._in_warmup and caps_after == entry.captures_before and not entry.was_concurrent:
+                self._scheduler.record_stage_observation(act.stage, act.batch_size, dur_ms)
+            for req in batch:
+                meta = kernel.active_metas.get(req.id)
+                if meta is not None and act.stage not in meta.completed_stages:
+                    meta.completed_stages = meta.completed_stages + (act.stage,)
+                    meta.last_stage_done_s = now_s
+            if self._trace.enabled and not self._in_warmup:
+                end_ts_s, extra_gpu = now_s, {}
+                if has_dev_events and ended is not None and self._gpu_clock_anchor_ev is not None:
+                    try:
+                        delta_s = float(self._gpu_clock_anchor_ev.elapsed_time(ended)) / 1000.0
+                        end_ts_s = self._gpu_clock_anchor_s + delta_s
+                        start_ts_s = end_ts_s - dur_ms / 1000.0
+                        extra_gpu = {
+                            "device_start_s": start_ts_s, "device_end_s": end_ts_s,
+                            "gpu_start_s": start_ts_s, "gpu_end_s": end_ts_s,
+                        }
+                    except (RuntimeError, ValueError, NotImplementedError):
+                        end_ts_s = now_s
+                for req in batch:
+                    self._trace.record(TraceRecord("gpu_end", end_ts_s, req.id,
+                                                   robot=None if req.robot is None else str(req.robot),
+                                                   stage=act.stage, batch_size=act.batch_size,
+                                                   partition_id=act.stream_id, lane_index=act.lane_index,
+                                                   gpu_duration_ms=dur_ms, extra=extra_gpu))
+            progressed = True
+
+        chain_on_dispatch = bool(getattr(getattr(self._scheduler, "config", None), "enable_serialization", True))
+        max_batch_map = {s: max(self._batch_sizes[s]) for s in self.order}
+        lane_caps = {s: len(lanes) for s, lanes in self.lanes.items()}
+
+        while True:
+            now_s = time.perf_counter()
+            active_map = kernel.ledger.active_dispatches()
+            allow_chain_init = (
+                self._scheduler.allow_same_stream_chaining(
+                    active_count=len(kernel.active_metas), waiting_count=len(self._waiting),
+                    active_dispatches=active_map,
+                )
+                and not active_map
+            )
+            if kernel.runq.promote_ready(
+                now_s, dag, kernel.active_metas, chain_on_dispatch=chain_on_dispatch,
+                allow_chain_init=allow_chain_init, on_cancel_fn=self._cancel_request,
+            ):
                 progressed = True
-            with self._lock:
-                if (self._stopping and not self._waiting and not self._device_inflight
-                        and not any(self._queues.values())):
-                    return
-                if not progressed:
-                    self._wake.wait(timeout=self.config.poll_interval_s)
+            if not any(kernel.runq.ready.values()):
+                break
+            free_lanes = {}
+            for st, lanes in self.lanes.items():
+                free_lane = self._free_lane(st)
+                free_lanes[st] = free_lane.index if free_lane is not None else None
+            cmd = self._scheduler.decide_dispatch(
+                now_s=now_s, ready_by_stage=kernel.runq.ready,
+                waiting_dep_by_stage={k: list(v) for k, v in kernel.runq.dep_waiting.items()},
+                active_dispatches=active_map, free_lanes=free_lanes, compatible_batch_fn=self._compatible_batch,
+                max_batch_by_stage=max_batch_map, requests_by_id=kernel.active_metas, waiting_count=len(self._waiting),
+                allowed_batch_sizes=self._batch_sizes, device_inflight=self._device_inflight,
+                lane_capacity_by_stage=lane_caps, ledger=kernel.ledger,
+            )
+            if cmd is None:
+                break
+            batch = [r for r in cmd.requests if not r.future.cancelled()]
+            kernel.runq.remove_ready(cmd.stage, cmd.requests)
+            for r in cmd.requests:
+                if r.future.cancelled():
+                    self._cancel_request(r)
+            if not batch:
+                progressed = True
+                continue
+            allowed = self._batch_sizes[cmd.stage]
+            if len(batch) not in allowed:
+                keep_b = max(b for b in allowed if b <= len(batch))
+                kernel.runq.prepend_ready(cmd.stage, batch[keep_b:])
+                batch = batch[:keep_b]
+            lane = self.lanes[cmd.stage][cmd.lane_index]
+            caps_before = lane.cudagraphs.stats["captures_after_warmup"] if lane.cudagraphs is not None else 0
+            self._execute_stage_batch(cmd.stage, lane, batch)
+            if lane.event is not None:
+                kernel.last_stream_events[cmd.stream_id] = lane.event
+            began_val, ended_val = batch[0].timing[cmd.stage][:2] if cmd.stage in batch[0].timing else (now_s, None)
+            dur_ms = (cmd.expected_duration_ms if cmd.expected_duration_ms > 0.0
+                      else dag.duration_ms(cmd.stage, len(batch), quantile="p50"))
+            deps, bids = dag.in_edges(cmd.stage), {r.id for r in batch}
+            dep_end_s = max([now_s] + [
+                e.dispatch.expected_end_s for e in kernel.ledger.entries.values()
+                if e.dispatch.stage in deps and any(rid in bids for rid in e.dispatch.request_ids)
+            ])
+            p_cls = "urgent" if any(r.priority_class == "urgent" for r in batch) else batch[0].priority_class
+            act = ActiveDispatch(cmd.stream_id, cmd.stage, lane.index, dep_end_s, dep_end_s + dur_ms / 1000.0,
+                                 len(batch), tuple(r.id for r in batch), min(r.deadline_s for r in batch), p_cls)
+            kernel.ledger.register_dispatch(now_s=now_s, dag=dag, dispatch=act, lane=lane, batch=batch,
+                                            began_ev=began_val, ended_ev=ended_val, captures_before=caps_before)
+            if self._trace.enabled and not self._in_warmup:
+                for r in batch:
+                    self._trace.record(TraceRecord("dispatch", now_s, r.id,
+                                                   robot=None if r.robot is None else str(r.robot),
+                                                   stage=cmd.stage, batch_size=len(batch), partition_id=cmd.stream_id,
+                                                   lane_index=lane.index, deadline_s=r.deadline_s,
+                                                   slack_ms=(r.deadline_s - now_s) * 1000.0, expected_ms=dur_ms,
+                                                   reason=cmd.reason))
+            progressed = True
+        return progressed
 
     def _step(self) -> bool:
         """One engine step: admit what fits, then submit stage batches from the last stage to the first.
@@ -626,6 +930,13 @@ class Engine:
         for requests in self._queues.values():
             pending.extend(requests)
             requests.clear()
+        if self._rt_kernel is not None:
+            for requests in self._rt_kernel.runq.dep_waiting.values():
+                pending.extend(requests)
+                requests.clear()
+            for requests in self._rt_kernel.runq.ready.values():
+                pending.extend(requests)
+                requests.clear()
         for request in {request.id: request for request in pending}.values():
             self._fail_request(request, self._device_error, after=_CompletionFence(self))
         return bool(pending)
@@ -649,9 +960,11 @@ class Engine:
             with self._lock:
                 if self._device_error is not None or not self._waiting:
                     return admitted
-                request = self._waiting[0]
+                idx = (self._scheduler.select_admission_index(list(self._waiting), now_s=time.perf_counter())
+                       if self._is_realtime else 0)
+                request = self._waiting[idx]
                 if request.future.cancelled():
-                    self._waiting.popleft()
+                    del self._waiting[idx]
                     self._finish_request(request, locked=True)
                     continue
                 try:
@@ -662,8 +975,13 @@ class Engine:
                     self.slots.release(request.handle)
                     request.handle = None
                     return admitted
-                self._waiting.popleft()
+                del self._waiting[idx]
             request.admitted_at = time.perf_counter()
+            if request.meta is not None:
+                request.meta.admitted_s = request.admitted_at
+                request.deadline_s = request.meta.deadline_s
+                request.budget_ms = request.meta.budget_ms
+                request.priority_class = request.meta.priority_class
             self._admitted[request.id] = request.admitted_at
             stream = self._upload
             admitted = True
@@ -685,7 +1003,10 @@ class Engine:
                 continue
             if any(isinstance(value, DeviceImage) for value in request.inputs.values()):
                 self._device_inflight += 1
-                self._device_requests.put(request)
+                if self._rt_decode and self._rt_kernel is not None:
+                    self._rt_kernel.ingress.push(request.deadline_s, request.id, request)
+                else:
+                    self._device_requests.put(request)
             else:
                 self._queue_for_first_stages(request)
 
@@ -821,16 +1142,25 @@ class Engine:
     def _queue_for_first_stages(self, request: _Request) -> None:
         """Append ``request`` to the queue of every stage without dependencies (engine thread)."""
         request.ready_at = time.perf_counter()
-        for stage in self.order:
-            if not self.stages[stage].depends_on:
-                self._queues[stage].append(request)
+        if request.meta is not None:
+            request.meta.ready_s = request.ready_at
+        if self._trace.enabled and not self._in_warmup:
+            self._trace.record(TraceRecord("ready", request.ready_at, request.id,
+                                           robot=None if request.robot is None else str(request.robot),
+                                           deadline_s=request.deadline_s))
+        if self._is_realtime and self._rt_kernel is not None and self._dag is not None:
+            self._rt_kernel.runq.enqueue_sources(request, self._dag)
+        else:
+            for stage in self.order:
+                if not self.stages[stage].depends_on:
+                    self._queues[stage].append(request)
 
     def _stream_context(self, stream):
         if stream is not None and callable(getattr(self._device_module, "stream", None)):
             return self._device_module.stream(stream)
         return contextlib.nullcontext()
 
-    def _make_decoder(self):
+    def _make_decoder(self, *, max_num_cpu_threads: int = 2):
         kwargs = {}
         try:
             params = inspect.signature(DeviceImageDecoder).parameters
@@ -844,6 +1174,8 @@ class Engine:
         ):
             if value is not None and (accepts_kw or name in params):
                 kwargs[name] = value
+        if max_num_cpu_threads != 2 and (accepts_kw or "max_num_cpu_threads" in params):
+            kwargs["max_num_cpu_threads"] = max_num_cpu_threads
         return DeviceImageDecoder(self.platform.device, **kwargs)
 
     def _device_images_loop(self) -> None:
@@ -859,6 +1191,117 @@ class Engine:
         """
         self._bind_device()
         stream = self._device_stream
+        dec_cfg = self._dag.hardware.ingress_decode if (self._rt_decode and self._dag is not None) else None
+        max_batch = max(1, int(dec_cfg.max_batch_size)) if dec_cfg is not None else 1
+        dec_threads = int(dec_cfg.worker_threads) if dec_cfg is not None else 2
+
+        def _ensure_decoder() -> None:
+            if self._decoder is None:
+                self._decoder = self._make_decoder(max_num_cpu_threads=dec_threads)
+
+        def _close_decoder() -> None:
+            if self._decoder is not None:
+                if self._device_error is not None:
+                    return  # shutdown synchronizes before retrying decoder teardown
+                try:
+                    close = getattr(self._decoder, "close", None)
+                    if callable(close):
+                        close()
+                except Exception as exc:  # retain the decoder for teardown after shutdown synchronizes
+                    logger.exception("could not release the device image decoder")
+                    self._fail_device(exc)
+                else:
+                    self._decoder = None
+
+        def _handle_capture_graphs(done: _CaptureImageGraphs) -> None:
+            # The engine thread is blocked on ``done``: nothing else captures or synchronizes the
+            # device, which is what graph capture needs here (see the class docstring).
+            if self._device_error is not None:
+                done.done.set()
+                return
+            try:
+                if self._decoder is not None:
+                    captured = self._decoder.capture_image_graphs()
+                    stats = self._decoder.image_graph_stats
+                    if captured or stats:
+                        logger.info("device image chain: %d graphs captured (%s)", captured, stats)
+            except Exception:  # noqa: BLE001 - the chain keeps running eagerly
+                logger.exception("could not capture the device image chain graphs")
+            finally:
+                done.done.set()
+
+        def _wait_ready(target_stream, ready_events) -> None:
+            if target_stream is None or ready_events is None:
+                return
+            if isinstance(ready_events, tuple):
+                for ev in ready_events:
+                    if ev is not None:
+                        target_stream.wait_event(ev)
+            else:
+                target_stream.wait_event(ready_events)
+
+        def _record_done_event(target_stream):
+            if target_stream is None:
+                return None, None
+            try:
+                ev = self._device_module.Event(enable_timing=self.stats_sink is not None)
+                ev.record(target_stream)
+                return ev, None
+            except Exception as exc:  # noqa: BLE001 - report a device error, keep the worker alive
+                logger.exception("could not record the device images' completion")
+                self._fail_device(exc)
+                return _CompletionFence(self), exc
+
+        def _decode_one(req: _Request):
+            if self._device_error is not None:
+                return req, req.inputs, _CompletionFence(self), self._device_error
+            inp = err = None
+            try:
+                _ensure_decoder()
+                with self._stream_context(stream), torch.inference_mode():
+                    _wait_ready(stream, req.inputs_ready)
+                    inp = self._decoder(req.inputs)
+            except Exception as exc:  # noqa: BLE001 - only this request fails
+                err = exc
+            ev, rec_err = _record_done_event(stream)
+            if rec_err is not None and err is None:
+                err = rec_err
+            return req, inp, ev, err
+
+        if self._rt_decode and self._rt_kernel is not None:
+            while True:
+                batch_reqs = self._rt_kernel.ingress.pop_batch(max_batch)
+                if batch_reqs is None:
+                    _close_decoder()
+                    return
+                reqs = []
+                for item in batch_reqs:
+                    if isinstance(item, _CaptureImageGraphs):
+                        _handle_capture_graphs(item)
+                    else:
+                        reqs.append(item)
+                if not reqs:
+                    continue
+                if self._device_error is not None:
+                    results = [(r, r.inputs, _CompletionFence(self), self._device_error) for r in reqs]
+                elif len(reqs) == 1:
+                    results = [_decode_one(reqs[0])]
+                else:
+                    try:
+                        _ensure_decoder()
+                        with self._stream_context(stream), torch.inference_mode():
+                            for r in reqs:
+                                _wait_ready(stream, r.inputs_ready)
+                            inputs_list = self._decoder.decode_batch([r.inputs for r in reqs])
+                        ev, err_ev = _record_done_event(stream)
+                        results = [(r, inp, ev, err_ev) for r, inp in zip(reqs, inputs_list)]
+                    except Exception:  # noqa: BLE001 - isolate bad request per item
+                        results = [_decode_one(r) for r in reqs]
+                with self._lock:
+                    self._device_ready.extend(results)
+                    self._wake.notify()
+            return
+
         wave = []
         stash = deque()  # items read ahead of a ticket batch, handled in order
 
@@ -884,22 +1327,11 @@ class Engine:
                     request.done.set()
                     continue
                 if request is not None:
-                    with self._wake:
+                    with self._lock:
                         self._device_ready.append((request, request.inputs, _CompletionFence(self), self._device_error))
                         self._wake.notify()
                     continue
             if isinstance(request, image_prefetch.Ticket):
-                # A request's views are handed over back to back and decode as one wave: every
-                # view's media-decoder transaction starts before any frame is fetched, so the hardware
-                # decodes them concurrently. The processor's boundary (or the admission item, or
-                # MAX_WAVE_VIEWS for a processor that sends none) closes the wave.
-                #
-                # The tickets already queued (this request's remaining views)
-                # are drained as one batch and their transactions start under one stream context
-                # and one GIL-releasing C call, in ticket order -- the same starts the per-ticket
-                # path issued, without the interpreter slices the prepare window interleaved
-                # between them. A non-ticket item read ahead goes to ``stash`` and is handled
-                # before anything still queued behind it.
                 tickets = [request]
                 while len(tickets) < MAX_WAVE_VIEWS and not stash:
                     try:
@@ -912,8 +1344,7 @@ class Engine:
                         stash.append(nxt)
                         break
                 try:
-                    if self._decoder is None:
-                        self._decoder = self._make_decoder()
+                    _ensure_decoder()
                     with self._stream_context(stream), torch.inference_mode():
                         self._decoder.start_batch([ticket.image for ticket in tickets])
                 except Exception as exc:  # noqa: BLE001 - these requests fail with it when admitted
@@ -926,65 +1357,26 @@ class Engine:
                 continue
             flush_wave()
             if isinstance(request, _CaptureImageGraphs):
-                # The engine thread is blocked on ``done``: nothing else captures or synchronizes the
-                # device, which is what graph capture needs here (see the class docstring).
-                try:
-                    if self._decoder is not None:
-                        captured = self._decoder.capture_image_graphs()
-                        stats = self._decoder.image_graph_stats
-                        if captured or stats:
-                            logger.info("device image chain: %d graphs captured (%s)", captured, stats)
-                except Exception:  # noqa: BLE001 - the chain keeps running eagerly
-                    logger.exception("could not capture the device image chain graphs")
-                finally:
-                    request.done.set()
+                _handle_capture_graphs(request)
                 continue
             if isinstance(request, image_prefetch.Boundary):
                 continue
             if request is None:
-                if self._decoder is not None:
-                    if self._device_error is not None:
-                        return  # shutdown synchronizes before retrying decoder teardown
-                    try:
-                        close = getattr(self._decoder, "close", None)
-                        if callable(close):
-                            close()
-                    except Exception as exc:  # retain the decoder for teardown after shutdown synchronizes
-                        logger.exception("could not release the device image decoder")
-                        self._fail_device(exc)
-                    else:
-                        self._decoder = None
+                _close_decoder()
                 return
-            inputs = error = event = None
-            try:
-                if self._decoder is None:
-                    self._decoder = self._make_decoder()
-                context = self._stream_context(stream)
-                with context, torch.inference_mode():
-                    if stream is not None and request.inputs_ready is not None:
-                        stream.wait_event(request.inputs_ready)
-                    inputs = self._decoder(request.inputs)
-            except Exception as exc:  # noqa: BLE001 - only this request fails
-                error = exc
-            if stream is not None:
-                try:
-                    event = self._device_module.Event(enable_timing=self.stats_sink is not None)
-                    event.record(stream)
-                except Exception as exc:  # noqa: BLE001 - report a device error, keep the worker alive
-                    logger.exception("could not record the device images' completion")
-                    self._fail_device(exc)
-                    event, error = _CompletionFence(self), exc
+            result = _decode_one(request)
             with self._lock:
-                self._device_ready.append((request, inputs, event, error))
+                self._device_ready.append(result)
                 self._wake.notify()
 
     def _prefetch_views(self, images) -> None:
         """Decode and resize a wave of prefetched ``DeviceImage`` views into their slots.
 
         The same stream, decoder and per-view path as the admission-time decode, one queue item per
-        view, with the wave's JPEGs decoded concurrently: their channel transactions start before any
-        frame is fetched. A decode that raises is recorded in every slot of the wave and fails those
-        requests at admission, as an admission-time decode failure would.
+        view, with the wave's JPEGs decoded in one DVPP pass: their channel transactions start
+        before any frame is fetched, so the media engine decodes them concurrently. A decode that
+        raises is recorded in every slot of the wave and fails those requests at admission, as an
+        admission-time decode failure would.
         """
         images = [image for image in images if getattr(image, "prefetch", None) is not None]
         if not images:
@@ -1121,7 +1513,7 @@ class Engine:
         stage_queue = self._queues[stage]
         head = stage_queue.popleft()
         if head.future.cancelled():
-            self._finish_request(head)
+            self._cancel_request(head)
             return []
         batch_sizes = self._batch_sizes[stage]
         if batch_sizes[-1] == 1 or not stage_queue:
@@ -1151,7 +1543,7 @@ class Engine:
             stage_queue.remove(request)
         return members
 
-    def _merge(self, stage: str, views: list[dict]) -> dict:
+    def _merge(self, stage: str, views: list[dict], *, reads: set[str] | None = None) -> dict:
         """Merge a batch's per-request inputs into the stage's ``StageBatch.inputs`` (``batching.merge``).
 
         Counts ``stats["padded_dispatch_<stage>"]`` when the batch's ragged inputs differ in length.
@@ -1164,8 +1556,12 @@ class Engine:
             A mapping: a dict for one request, a lazily merged ``batching.MergedInputs`` for several. Ragged
             handoff tensors are left-padded and come with ``<name>_lengths`` (``int32 [B]``).
         """
-        axes = {name: self._batch_axis(stage, name) for name, value in views[0].items() if torch.is_tensor(value)}
-        merged = batching.merge(views, axes, self._ragged[stage])
+        if reads is not None and len(views) > 1:
+            axes = {name: self._batch_axis(stage, name)
+                    for name in reads if name in views[0] and torch.is_tensor(views[0][name])}
+        else:
+            axes = {name: self._batch_axis(stage, name) for name, value in views[0].items() if torch.is_tensor(value)}
+        merged = batching.merge(views, axes, self._ragged[stage], reads=reads)
         for name, (_, seq_axis) in self._ragged[stage].items():
             if len(views) > 1 and len({view[name].shape[seq_axis] for view in views if name in view}) > 1:
                 self.stats[f"padded_dispatch_{stage}"] += 1
@@ -1201,11 +1597,17 @@ class Engine:
         """
         batch_size = len(batch)
         final = stage in self.final_stages
-        timed = self.stats_sink is not None
+        timed = self.stats_sink is not None or self._is_realtime or self._trace.enabled
         inputs = out = stage_batch = None
         hosts = []
+        inf_ctx = contextlib.nullcontext() if torch.is_inference_mode_enabled() else torch.inference_mode()
+        if lane.stream is not None and self._in_engine_loop:
+            self._device_module.set_stream(lane.stream)
+            lane_ctx = contextlib.nullcontext()
+        else:
+            lane_ctx = lane.use_stream()
         try:
-            with lane.use_stream(), torch.inference_mode(), span(
+            with lane_ctx, inf_ctx, span(
                     self._span_names[stage], batch_size=batch_size, lane=lane.index,
                     requests=",".join(str(request.id) for request in batch)):
                 with span("wait"):
@@ -1216,7 +1618,9 @@ class Engine:
                 if timed:
                     began = _timing_event(lane)
                     began_at = time.perf_counter()
-                inputs = self._merge(stage, [self._stage_inputs(stage, r) for r in batch])
+                stage_reads = (self._reads.get(stage)
+                               if (lane.cudagraphs is not None and lane.cudagraphs.warmed_up) else None)
+                inputs = self._merge(stage, [self._stage_inputs(stage, r) for r in batch], reads=stage_reads)
                 if lane.cudagraphs is not None:
                     out = lane.cudagraphs.run(stage, batch_size, inputs)
                 else:
@@ -1232,7 +1636,7 @@ class Engine:
                     ended = _timing_event(lane)
                     ended_at = time.perf_counter()
                 if final:
-                    _, event = self._copy_to_host(stage, lane, out, batch_size, hosts=hosts)
+                    hosts, event = self._copy_to_host(stage, lane, out, batch_size, hosts=hosts)
                 else:  # copy out of the lane's buffers before its next dispatch
                     for i, request in enumerate(batch):
                         request.outputs[stage] = {name: self._row(stage, name, out[name], i, batch_size).clone()
@@ -1263,14 +1667,23 @@ class Engine:
         for request in batch:
             request.events[stage] = event
             request.dispatched.add(stage)
+        if not self._is_realtime and self._trace.enabled and not self._in_warmup:
+            ts = time.perf_counter()
+            for r in batch:
+                self._trace.record(TraceRecord("dispatch", ts, r.id, robot=None if r.robot is None else str(r.robot),
+                                               stage=stage, batch_size=batch_size, partition_id=f"{stage}_{lane.index}",
+                                               lane_index=lane.index, deadline_s=r.deadline_s, reason="fifo"))
         if final:
             self._completions.put((event, batch, hosts))
             return
-        for consumer in self.stages.consumers(stage):
-            deps = self.stages[consumer].depends_on
-            for request in batch:
-                if all(d in request.dispatched for d in deps):
-                    self._queues[consumer].append(request)
+        if self._is_realtime and self._rt_kernel is not None and self._dag is not None:
+            self._rt_kernel.runq.enqueue_dependents(batch, stage, self._dag)
+        else:
+            for consumer in self.stages.consumers(stage):
+                deps = self.stages[consumer].depends_on
+                for request in batch:
+                    if all(d in request.dispatched for d in deps):
+                        self._queues[consumer].append(request)
 
     def _row(self, stage, name, tensor, i, batch_size):
         """Request ``i``'s row of output ``name`` in a batch of ``batch_size``.
@@ -1302,14 +1715,34 @@ class Engine:
                 self._to_host(stage, out, i, batch_size, hosts=hosts)
             return hosts, lane.record()
         ready = lane.record()
-        with self._stream_context(lane.copy_stream):
-            lane.copy_stream.wait_event(ready)
-            for value in out.values():  # eager outputs must outlive the copies
-                value.record_stream(lane.copy_stream)
-            for i in range(batch_size):
-                self._to_host(stage, out, i, batch_size, hosts=hosts)
-            event = self._device_module.Event()
-            event.record(lane.copy_stream)
+        fast_stream = self._in_engine_loop and lane.stream is not None
+        if fast_stream:
+            self._device_module.set_stream(lane.copy_stream)
+            copy_ctx = contextlib.nullcontext()
+        else:
+            copy_ctx = self._stream_context(lane.copy_stream)
+        try:
+            with copy_ctx:
+                lane.copy_stream.wait_event(ready)
+                for value in out.values():  # eager outputs must outlive the copies
+                    value.record_stream(lane.copy_stream)
+                if (batch_size > 1 and "_to_host" not in self.__dict__ and type(self)._to_host is Engine._to_host
+                        and all(self._batch_axis(stage, name) == 0 for name in out)):
+                    base = len(hosts)
+                    hosts.extend({} for _ in range(batch_size))
+                    for name, value in out.items():
+                        hb = torch.empty(value.shape, dtype=value.dtype, pin_memory=True)
+                        for i in range(batch_size):
+                            hosts[base + i][name] = hb.narrow(0, i, 1)
+                        hb.copy_(value, non_blocking=True)
+                else:
+                    for i in range(batch_size):
+                        self._to_host(stage, out, i, batch_size, hosts=hosts)
+                event = self._device_module.Event()
+                event.record(lane.copy_stream)
+        finally:
+            if fast_stream:
+                self._device_module.set_stream(lane.stream)
         return hosts, event
 
     def _to_host(self, stage, out, i, batch_size, *, hosts=None) -> dict:
@@ -1447,6 +1880,22 @@ class Engine:
         if not request.future.done():
             request.future.set_exception(exc)
 
+    def _request_fence(self, request: _Request) -> _CompletionFence | None:
+        events = []
+        for source in (request.inputs_ready, *request.events.values()):
+            if source is None:
+                continue
+            if isinstance(source, (tuple, list)):
+                events.extend(ev for ev in source if ev is not None)
+            else:
+                events.append(source)
+        if not events:
+            return None
+        return _CompletionFence(self, events[0] if len(events) == 1 else tuple(events))
+
+    def _cancel_request(self, request: _Request) -> None:
+        self._finish_request(request, after=self._request_fence(request))
+
     def _finish_request(self, request: _Request, locked: bool = False, after: Any = None) -> None:
         """Release what a request holds once it completed, failed or was dropped (engine or completion thread).
 
@@ -1477,10 +1926,17 @@ class Engine:
                 self._upload_batcher.release(slab, after=after)
         request.inputs = None
         request.outputs.clear()
+        finish_s = time.perf_counter()
+        e2e_start = request.meta.arrival_s if request.meta is not None else request.submitted_at
+        e2e_ms = (finish_s - e2e_start) * 1000.0
         if locked:
+            if self._is_realtime and self._rt_kernel is not None:
+                self._rt_kernel.pending_completions.append((request.id, finish_s, e2e_ms))
             self._inflight[request.robot] -= 1
             self._wake.notify()
         else:
             with self._lock:
+                if self._is_realtime and self._rt_kernel is not None:
+                    self._rt_kernel.pending_completions.append((request.id, finish_s, e2e_ms))
                 self._inflight[request.robot] -= 1
                 self._wake.notify()
