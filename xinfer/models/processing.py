@@ -99,7 +99,8 @@ def device_image(image, sizes, resize) -> DeviceImage:
         resize: the model's resize recipe, ``(mode, antialias)`` per step.
     """
     if isinstance(image, (bytes, bytearray)):
-        data = torch.frombuffer(bytearray(image), dtype=torch.uint8)
+        buf = bytearray(image) if isinstance(image, bytes) else image
+        data = torch.frombuffer(buf, dtype=torch.uint8)
     else:
         data = torch.from_numpy(np.require(image, requirements=("C", "W")))  # copies a read-only wire frame
     return DeviceImage(data, tuple(tuple(size) for size in sizes), tuple(resize))

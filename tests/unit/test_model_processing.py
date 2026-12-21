@@ -189,3 +189,13 @@ def test_warmup_preserves_unbucketed_requests_and_expands_each_models_variant():
     assert [r.tensors["width"] for r in variants] == [16, 8, 32, 24]
     assert all(r.meta is ranged.meta for r in variants[:2])
     assert all(r.meta is other.meta for r in variants[2:])
+
+
+def test_device_image_frombuffer_emits_no_readonly_warning():
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        img = device_image(b"\xff\xd8\xff\xd9", ((28, 28),), (("bicubic", True),))
+    assert img.data.dtype == torch.uint8 and img.data.numel() == 4
+    assert not any("not writable" in str(w.message) for w in caught)

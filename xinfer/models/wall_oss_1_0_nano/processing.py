@@ -395,6 +395,7 @@ class WallOSS10NanoInputProcessor:
             if key in _DESKTOP_MASKED_DOF:
                 self.dof_mask[:, :, start:start + dim] = 0.0
             start += dim
+        self._state_bins = np.linspace(-1, 1, model_config.state_bins + 1)[:-1]
 
     def _normalize_state(self, x: np.ndarray) -> np.ndarray:
         """``(x - min) / delta · 2 - 1`` in float64, clamped to ``[-1, 1]`` when the checkpoint clamps."""
@@ -521,7 +522,7 @@ class WallOSS10NanoInputProcessor:
         # State: normalized, then binned into the prompt.
         agent_pos, agent_mask, arms = build_state(state, c)
         proprio = self._normalize_state(agent_pos)[None]  # [1, 1, state_dim]
-        digits = np.digitize(proprio, np.linspace(-1, 1, c.state_bins + 1)[:-1]) - 1
+        digits = np.digitize(proprio, self._state_bins) - 1
         values = digits[0, 0][agent_mask[0] != 0]
         state_text = " ".join(map(str, values))
 
@@ -622,6 +623,7 @@ class WallOSS10NanoOutputProcessor:
                                                                                             c.action_dim)
         action = ((normalized[0] + 1) / 2) * c.action_norm.delta + c.action_norm.min
         response = {}
+        arms_f32 = []
         for side, key in _ARMS:
             state = request.meta["arms"][side]
             position = state[None, 0:3] + action[:, self._segments[f"{side}_ee_cartesian_pos_relative"]]
@@ -634,8 +636,7 @@ class WallOSS10NanoOutputProcessor:
             if not np.isfinite(arm).all():
                 raise FloatingPointError(f"non-finite {key}")
             response[key] = arm.tolist()
+            arms_f32.append(arm)
         response["predict_action_norm"] = normalized
-        response["action_pred"] = np.concatenate(
-            [np.asarray(response["follow1_pos"], dtype=np.float32), np.asarray(response["follow2_pos"], np.float32)],
-            axis=-1)
+        response["action_pred"] = np.concatenate(arms_f32, axis=-1)
         return response
