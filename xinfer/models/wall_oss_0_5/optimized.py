@@ -24,6 +24,7 @@ import torch
 from torch import nn
 
 from xinfer.models.layers.basic import ParamGroup
+from xinfer.models.layers.quantization.base import Unquantized
 from xinfer.models.layers.rotary import inverse_frequencies, mrope_cos_sin, vision_rotary_angles
 from xinfer.loader import Source
 from xinfer.ops import active_ops
@@ -197,6 +198,62 @@ class OptimizedAction(nn.Module):
             self._steps[steps] = (times[1:] - times[:-1]).tolist()
         return self._steps[steps]
 
+    def _folded_embed_plan(self, steps: int, device):
+        """Fold bias-free FP32 ``ActionHead`` ``w1`` + ``w2`` into per-step constants in FP64.
+
+        Cross-platform (CUDA & Ascend): ``ActionHead.embed`` computes
+        ``w3(silu(w2([w1([x, dof]), time_embedding(tau)])))`` with no nonlinearity between ``w1`` and ``w2``.
+        Splitting ``w2 = [W2a | W2b]`` and ``w1 = [W1_x | W1_dof]`` folds ``W12 = W2a @ W1`` and
+        ``T_step = time_embedding(t_step) @ W2b.T`` once in FP64 on CPU (then casts to FP32 on ``device``),
+        eliminating both ``torch.cat`` launches, ``torch.linspace`` schedule construction, and the
+        ``[H, 2048] x [2048, 1024]`` ``w2`` GEMM on every Euler step while staying within ~1e-6 FP32
+        (~99.93% bit-exact after the BF16 entry cast). Returns ``None`` if ``w1``/``w2`` are biased,
+        non-FP32, or quantized.
+        """
+        ah = self.action_head
+        w1, w2 = ah.w1, ah.w2
+        q1, q2 = getattr(w1, "quant", None), getattr(w2, "quant", None)
+        if (w1.bias is not None or w2.bias is not None
+                or w1.weight.dtype != torch.float32 or w2.weight.dtype != torch.float32
+                or (q1 is not None and not isinstance(q1, Unquantized))
+                or (q2 is not None and not isinstance(q2, Unquantized))):
+            return None
+        w1_w, w2_w = w1.weight, w2.weight
+        w1_ver = None if w1_w.is_inference() else w1_w._version
+        w2_ver = None if w2_w.is_inference() else w2_w._version
+        sig = (id(w1_w), id(w2_w), w1_w.data_ptr(), w2_w.data_ptr(), w1_ver, w2_ver)
+        if getattr(self, "_embed_sig", None) != sig:
+            self._embed_cache = {}
+            self._embed_weights = (w1_w, w2_w)
+            self._embed_sig = sig
+        key = (steps, device)
+        plan = self._embed_cache.get(key)
+        if plan is None:
+            hidden = ah.hidden
+            d_act = w1_w.shape[1] // 2
+            with torch.no_grad():
+                # Fold in FP64 on CPU so accumulation error stays ~1e-6 and NPU never runs FP64 matmul.
+                w1_64 = w1_w.detach().to(device="cpu", dtype=torch.float64)
+                w2_64 = w2_w.detach().to(device="cpu", dtype=torch.float64)
+                w2_a, w2_b = w2_64[:, :hidden], w2_64[:, hidden:]
+                w12_64 = w2_a @ w1_64
+                w12_x = w12_64[:, :d_act].to(device=device, dtype=torch.float32).contiguous()
+                w12_dof = w12_64[:, d_act:].to(device=device, dtype=torch.float32).contiguous()
+                dof_ones_64 = w12_64[:, d_act:].sum(dim=-1)
+                times_cpu = torch.linspace(0.0, 1.0, steps + 1, dtype=torch.float32) * FLOW_TIME_SCALE
+                te_sched_64 = ah.time_embedding(times_cpu[:-1]).to(torch.float64)
+                te_one_64 = ah.time_embedding(torch.ones_like(times_cpu[:1])).to(torch.float64)
+                t_sched_64 = te_sched_64 @ w2_b.t()
+                t_one_64 = te_one_64 @ w2_b.t()
+                t_sched = t_sched_64.to(device=device, dtype=torch.float32).contiguous()
+                t_one = t_one_64.reshape(1, 1, hidden).to(device=device, dtype=torch.float32).contiguous()
+                t_sched_all1 = (t_sched_64 + dof_ones_64[None, :]).to(device=device, dtype=torch.float32).contiguous()
+                t_one_all1 = (t_one_64 + dof_ones_64[None, :]).reshape(1, 1, hidden).to(
+                    device=device, dtype=torch.float32).contiguous()
+            plan = (w12_x, w12_dof, t_sched, t_one, t_sched_all1, t_one_all1)
+            self._embed_cache[key] = plan
+        return plan
+
     def forward(self, x_in, prompt_kv, out):
         """Euler flow over the action tokens (inputs and semantics as ``WallOSS05.denoise``, one request).
 
@@ -211,7 +268,6 @@ class OptimizedAction(nn.Module):
         p = prompt_kv.shape[-2]
         steps = int(x_in["num_steps"])
         dts = self.step_sizes(steps, device)
-        times = torch.linspace(0.0, 1.0, steps + 1, device=device, dtype=torch.float32) * FLOW_TIME_SCALE
         rows = torch.arange(horizon, device=device)
         rtc = "rtc_actions" in x_in
         delay = x_in["inference_delay"].reshape(1) if rtc else torch.zeros(1, dtype=torch.int64, device=device)
@@ -234,7 +290,6 @@ class OptimizedAction(nn.Module):
             keys, values = cache[i, 0], cache[i, 1]
             cache_views.append((keys[0], values[0], keys.transpose(1, 2), values.transpose(1, 2)))
         start = torch.full((1,), p, dtype=torch.int32, device=device)
-        dof = x_in["dof_mask"].to(torch.float32)
         x = x_in["noise"].to(torch.float32)
         prefix = None
         if rtc:
@@ -242,8 +297,10 @@ class OptimizedAction(nn.Module):
             if prefix.shape[1] < horizon:  # repeat the last pinned row
                 prefix = torch.cat([prefix, prefix[:, -1:].expand(-1, horizon - prefix.shape[1], -1)], dim=1)
             x = torch.where(pinned[..., None], prefix, x)
+        dof_all = bool(x_in["dof_mask_all"])
         dof_mask = padding = None
-        if not x_in["dof_mask_all"]:
+        if not dof_all:
+            dof = x_in["dof_mask"].to(torch.float32)
             dof_mask, padding = dof, x_in["padding_action"].to(torch.float32) - x
         pinned_rows = delay.to(torch.int32) if rtc else None
         last = len(self.layers) - 1
@@ -252,13 +309,41 @@ class OptimizedAction(nn.Module):
         # forward pass. Backends that consume flash_mask directly (CUDA and CPU reference) resolve to
         # nullcontext with zero overhead.
         scope = getattr(ops.prefix_kvcache_attention, "action_scope", nullcontext)
+        ah = self.action_head
+        plan = self._folded_embed_plan(steps, device)
+        if plan is not None:
+            w12_x, w12_dof, t_sched, t_one, t_sched_all1, t_one_all1 = plan
+            if not rtc and dof_all:
+                step_biases = dof_proj = None
+            elif dof_all:
+                dof_proj = None
+                step_biases = torch.where(pinned[None, ..., None], t_one_all1[None], t_sched_all1[:, None, None, :])
+            else:
+                dof_proj = ops.linear(dof, w12_dof)
+                step_biases = (
+                    torch.where(pinned[None, ..., None], t_one[None], t_sched[:, None, None, :]).add_(dof_proj[None])
+                    if rtc else None
+                )
+        else:
+            times = torch.linspace(0.0, 1.0, steps + 1, device=device, dtype=torch.float32) * FLOW_TIME_SCALE
+            if dof_all:
+                dof = x_in["dof_mask"].to(torch.float32)
         prefetch_weights, qkv_rope_kvcache = ops.prefetch_weights, ops.qkv_rope_kvcache
         gemm_epilogue, gemm_glu_epilogue = ops.gemm_epilogue, ops.gemm_glu_epilogue
         add_rms_norm = ops.add_rms_norm
         with scope():
             for step in range(steps):
-                tau = torch.where(pinned, torch.ones_like(times[step]), times[step])
-                h = self.action_head.embed(x, tau, dof).to(DTYPE)
+                if plan is not None:
+                    if step_biases is not None:
+                        jf = ops.linear(x, w12_x).add_(step_biases[step])
+                    elif dof_proj is not None:
+                        jf = ops.linear(x, w12_x, t_sched[step]).add_(dof_proj)
+                    else:
+                        jf = ops.linear(x, w12_x, t_sched_all1[step])
+                    h = ah.w3(ah._silu(jf)).to(DTYPE)
+                else:
+                    tau = torch.where(pinned, torch.ones_like(times[step]), times[step])
+                    h = ah.embed(x, tau, dof).to(DTYPE)
                 normed = ops.rms_norm(h, self.layers[0].input_norm, eps)
                 for i, layer in enumerate(self.layers):
                     # this layer's later weights and the next layer's QKV, read while the QKV and attention run
