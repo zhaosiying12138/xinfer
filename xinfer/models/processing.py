@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import functools
 import re
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -99,7 +100,12 @@ def device_image(image, sizes, resize) -> DeviceImage:
         resize: the model's resize recipe, ``(mode, antialias)`` per step.
     """
     if isinstance(image, (bytes, bytearray)):
-        data = torch.frombuffer(bytearray(image), dtype=torch.uint8)
+        # Cross-platform (CUDA & Ascend): encoded JPEG bytes are strictly read-only downstream
+        # (uploaded directly to nvJPEG or CANN VDEC), so wrap the immutable wire buffer zero-copy
+        # without allocating a mutable copy; silence PyTorch's non-writable buffer warning on bytes.
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="The given buffer is not writable", category=UserWarning)
+            data = torch.frombuffer(image, dtype=torch.uint8)
     else:
         data = torch.from_numpy(np.require(image, requirements=("C", "W")))  # copies a read-only wire frame
     return DeviceImage(data, tuple(tuple(size) for size in sizes), tuple(resize))
