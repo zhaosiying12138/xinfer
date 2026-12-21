@@ -554,4 +554,29 @@ def mxfp8_qkv_rope_epilogue(x, weight, bias, cos, sin, num_heads, head_dim):
     w_q, w_scales = weight
     a_mx = _unpack_swizzle(a_scales, a_q.shape[0], a_q.shape[1])
     y = _mx_matmul(a_q, a_mx, w_q, w_scales, bias)
+    m = y.shape[0]
+    if num_heads == 16 and head_dim == 64 and cos.shape[1] == 32:
+        out = torch.empty_like(y)
+        if _native.launch_kernel(
+            "rope_qk_hd64_bf16",
+            (out, y, cos.contiguous(), sin.contiguous()),
+            (m,),
+        ):
+            return out
+    if 2 * cos.shape[1] == head_dim and callable(getattr(torch_npu, "npu_rotary_mul", None)):
+        cached = getattr(cos, "_xinfer_rope_cs_bf16", None)
+        if cached is not None and cached[0] is sin:
+            c2, s2 = cached[1], cached[2]
+        else:
+            c2 = torch.cat((cos, cos), dim=-1).view(1, m, 1, head_dim).to(torch.bfloat16)
+            s2 = torch.cat((sin, sin), dim=-1).view(1, m, 1, head_dim).to(torch.bfloat16)
+            cos._xinfer_rope_cs_bf16 = (sin, c2, s2)
+        rot_cols = 2 * num_heads * head_dim
+        rot_qk = torch_npu.npu_rotary_mul(
+            y[:, :rot_cols].view(1, m, 2 * num_heads, head_dim),
+            c2,
+            s2,
+            rotary_mode="half",
+        ).view(m, rot_cols)
+        return torch.cat((rot_qk, y[:, rot_cols:]), dim=1)
     return rope_qk_heads(y.float(), cos, sin, num_heads, head_dim).to(torch.bfloat16)

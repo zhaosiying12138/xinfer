@@ -125,6 +125,7 @@ xinfer_aot_module(gdnv gdn.gdnv_kernels gdrprep_bf16)
 xinfer_aot_module(gdn_layout gdn.gdn_layout_kernels gdrapply_bf16 gdrtailmix_bf16)
 xinfer_aot_module(conv_gemm gdn.conv_gemm dconv4_c6144)
 xinfer_aot_module(square_cast elem.square_cast_kernels qksq_c6144 rawsq_r128 quant_u8)
+xinfer_aot_module(mxfp8_elem elem.mxfp8_kernels rope_qk_hd64_bf16 rope_full_d128_qkv_bf16 bf16_add_f32)
 
 set(_ELEM_ASC_SOURCE "${PROJECT_SOURCE_DIR}/elem/pack_swizzle_32_4_4.asc")
 set(_ELEM_ASC_OBJECT "${CMAKE_BINARY_DIR}/elem_asc/pack_swizzle_32_4_4.o")

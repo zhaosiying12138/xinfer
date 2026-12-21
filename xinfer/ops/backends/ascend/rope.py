@@ -8,6 +8,7 @@ deviations are signed zeros), tolerance for the composed forms.
 
 import torch
 
+from xinfer.ops.backends.ascend import _native
 from xinfer.ops.backends.ascend._support import PLATFORMS, PRIORITY, VERSION, partial, xc
 from xinfer.ops.reference.rope import rope_full as reference_rope_full
 from xinfer.ops.registry import register
@@ -86,6 +87,24 @@ def rope_full(q, k, cos, sin, rotary_dim):
     # contiguous head, rotate it with the affine kernel (its width equals the rotary
     # dim there) and splice the pass-through suffix back: bit for bit the generic
     # program's values at ~27us per call. Other shapes keep the direct entry.
+    if (
+        int(rotary_dim) == 128
+        and q.ndim == 4 and k.ndim == 4
+        and q.shape[0] == 1 and k.shape[0] == 1
+        and q.shape[2] == 16 and q.shape[3] == 128
+        and k.shape[1] == q.shape[1] and k.shape[2] == 2 and k.shape[3] == 128
+        and q.dtype == torch.bfloat16 and k.dtype == torch.bfloat16
+        and k.data_ptr() == q.data_ptr() + 2048 * 2
+        and q.stride() == (q.shape[1] * 2560, 2560, 128, 1)
+        and k.stride() == (q.shape[1] * 2560, 2560, 128, 1)
+        and cos.dtype == torch.float32 and sin.dtype == torch.float32
+        and tuple(cos.shape) == (1, q.shape[1], 64) and sin.shape == cos.shape
+        and cos.is_contiguous() and sin.is_contiguous()
+    ):
+        q_out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+        k_out = torch.empty(k.shape, dtype=k.dtype, device=k.device)
+        if _native.launch_kernel("rope_full_d128_qkv_bf16", (q_out, k_out, q, cos, sin), (q.shape[1],)):
+            return q_out, k_out
     if (q.ndim == 4 and k.ndim == 4 and rotary_dim in (64, 128)
             and 0 < int(rotary_dim) < q.shape[-1] and q.shape[-1] == k.shape[-1]
             and q.shape[:-2] == k.shape[:-2]

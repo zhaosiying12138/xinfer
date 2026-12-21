@@ -14,6 +14,17 @@ namespace xinfer::aot::elem_glue {
 using xinfer::aot::glue::TensorView;
 
 extern "C" {
+int32_t xinfer_aot_bf16_add_f32_call(void*, void*, void*, int64_t, void* stream);
+const char* xinfer_aot_bf16_add_f32_get_last_error();
+}
+
+void bf16_add_f32(TensorView out, TensorView a, TensorView b, int64_t tiles) {
+  xinfer::aot::glue::Launch("bf16_add_f32", xinfer_aot_bf16_add_f32_call,
+                            xinfer_aot_bf16_add_f32_get_last_error, out, a, b, tiles);
+}
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(bf16_add_f32, xinfer::aot::elem_glue::bf16_add_f32);
+
+extern "C" {
 int32_t xinfer_aot_qksq_c6144_call(void*, void*, int64_t, void* stream);
 const char* xinfer_aot_qksq_c6144_get_last_error();
 }
@@ -45,5 +56,28 @@ void rawsq_r128(TensorView sq, TensorView x, int64_t rows) {
                             xinfer_aot_rawsq_r128_get_last_error, sq, x, rows);
 }
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(rawsq_r128, xinfer::aot::elem_glue::rawsq_r128);
+
+extern "C" {
+int32_t xinfer_aot_rope_full_d128_qkv_bf16_call(void*, void*, void*, void*, void*, int64_t, void* stream);
+const char* xinfer_aot_rope_full_d128_qkv_bf16_get_last_error();
+}
+
+void rope_full_d128_qkv_bf16(TensorView q_out, TensorView k_out, TensorView inp, TensorView cos, TensorView sin,
+                             int64_t rows) {
+  xinfer::aot::glue::Launch("rope_full_d128_qkv_bf16", xinfer_aot_rope_full_d128_qkv_bf16_call,
+                            xinfer_aot_rope_full_d128_qkv_bf16_get_last_error, q_out, k_out, inp, cos, sin, rows);
+}
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(rope_full_d128_qkv_bf16, xinfer::aot::elem_glue::rope_full_d128_qkv_bf16);
+
+extern "C" {
+int32_t xinfer_aot_rope_qk_hd64_bf16_call(void*, void*, void*, void*, int64_t, void* stream);
+const char* xinfer_aot_rope_qk_hd64_bf16_get_last_error();
+}
+
+void rope_qk_hd64_bf16(TensorView out, TensorView inp, TensorView cos, TensorView sin, int64_t rows) {
+  xinfer::aot::glue::Launch("rope_qk_hd64_bf16", xinfer_aot_rope_qk_hd64_bf16_call,
+                            xinfer_aot_rope_qk_hd64_bf16_get_last_error, out, inp, cos, sin, rows);
+}
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(rope_qk_hd64_bf16, xinfer::aot::elem_glue::rope_qk_hd64_bf16);
 
 }  // namespace xinfer::aot::elem_glue

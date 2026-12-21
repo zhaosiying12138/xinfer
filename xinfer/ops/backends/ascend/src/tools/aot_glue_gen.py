@@ -69,7 +69,8 @@ _DIRECTORIES = {
         "bias_add_cast_simd_rows8_c1280", "bias_add_cast_simd_rows4_c2048"),
     "gdn": ("gdrprep_bf16", "gdrapply_bf16", "gdrtailmix_bf16", "dconv4_c6144"),
     "denoise": ("denoise_input_embed", "denoise_fp32head_cube", "denoise_fp32head_prep"),
-    "elem": ("qksq_c6144", "rawsq_r128", "quant_u8"),
+    "elem": ("qksq_c6144", "rawsq_r128", "quant_u8",
+             "rope_qk_hd64_bf16", "rope_full_d128_qkv_bf16", "bf16_add_f32"),
     "resample": ("aa_v_720_1280_128_224", "aa_h_720_1280_128_224",
                  "aa_v_480_640_160_224", "aa_h_480_640_160_224"),
 }
