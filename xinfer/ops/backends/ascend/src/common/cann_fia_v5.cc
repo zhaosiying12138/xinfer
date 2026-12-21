@@ -1,4 +1,4 @@
-// C ABI for aclnnFusedInferAttentionScoreV5 with BNSD inputs or packed TND vision inputs.
+// C ABI for aclnnFusedInferAttentionScoreV5 with BNSD, BSND, or packed TND vision inputs.
 #include "ffi.h"
 
 #include <aclnn/acl_meta.h>
@@ -113,11 +113,27 @@ Call PrepareRawBnsd(void* out, void* q, void* k, void* v, void* drop, const int6
   call.q = DescribeRaw(q, bnsd, 4, ACL_BF16);
   call.k = DescribeSingletonRaw(k, kv, 4, ACL_BF16);
   call.v = DescribeSingletonRaw(v, kv, 4, ACL_BF16);
-  call.mask = DescribeRaw(drop, mask, 4, ACL_BOOL);
+  if (drop != nullptr) call.mask = DescribeRaw(drop, mask, 4, ACL_BOOL);
   call.out = DescribeRaw(out, bsnd_output ? bsnd : bnsd, 4, ACL_BF16);
   char bnsd_layout[] = "BNSD";
   char bsnd_output_layout[] = "BNSD_BSND";
   BuildExecutor(call, bsnd_output ? bsnd_output_layout : bnsd_layout, dims[1], dims[4], scale, inner_precise);
+  return call;
+}
+
+Call PrepareRawBsnd(void* out, void* q, void* k, void* v, void* drop, const int64_t* dims,
+                    double scale, int64_t inner_precise) {
+  const int64_t bsnd[4] = {dims[0], dims[2], dims[1], dims[3]};
+  const int64_t kv[4] = {dims[0], dims[5], dims[4], dims[3]};
+  const int64_t mask[4] = {dims[0], 1, dims[2], dims[5]};
+  Call call;
+  call.q = DescribeRaw(q, bsnd, 4, ACL_BF16);
+  call.k = DescribeSingletonRaw(k, kv, 4, ACL_BF16);
+  call.v = DescribeSingletonRaw(v, kv, 4, ACL_BF16);
+  if (drop != nullptr) call.mask = DescribeRaw(drop, mask, 4, ACL_BOOL);
+  call.out = DescribeRaw(out, bsnd, 4, ACL_BF16);
+  char bsnd_layout[] = "BSND";
+  BuildExecutor(call, bsnd_layout, dims[1], dims[4], scale, inner_precise);
   return call;
 }
 
@@ -167,6 +183,18 @@ void RawBnsdLaunch(int32_t device, void* out, void* workspace, int64_t workspace
                    void* k, void* v, void* drop, const int64_t* dims, double scale,
                    int64_t inner_precise, bool bsnd_output) {
   auto call = PrepareRawBnsd(out, q, k, v, drop, dims, scale, inner_precise, bsnd_output);
+  EnqueueRaw(call, workspace, workspace_bytes, device);
+}
+
+int64_t RawBsndWorkspaceBytes(void* out, void* q, void* k, void* v, void* drop, const int64_t* dims,
+                              double scale, int64_t inner_precise) {
+  return WorkspaceBytes(PrepareRawBsnd(out, q, k, v, drop, dims, scale, inner_precise));
+}
+
+void RawBsndLaunch(int32_t device, void* out, void* workspace, int64_t workspace_bytes, void* q,
+                   void* k, void* v, void* drop, const int64_t* dims, double scale,
+                   int64_t inner_precise) {
+  auto call = PrepareRawBsnd(out, q, k, v, drop, dims, scale, inner_precise);
   EnqueueRaw(call, workspace, workspace_bytes, device);
 }
 
@@ -220,6 +248,19 @@ extern "C" int64_t xinfer_cann_fia_v5_bnsd_bsnd_workspace_size(
   return BnsdWorkspaceSize(out, q, k, v, drop, dims, scale, inner_precise, true);
 }
 
+extern "C" int64_t xinfer_cann_fia_v5_bsnd_workspace_size(
+    int32_t, void* out, void* q, void* k, void* v, void* drop,
+    const int64_t* dims, double scale, int64_t inner_precise) {
+  try {
+    return xinfer::cann_fia_v5::RawBsndWorkspaceBytes(out, q, k, v, drop, dims, scale, inner_precise);
+  } catch (const std::exception& error) {
+    FiaError() = std::string("fia v5 bsnd workspace: ") + error.what();
+  } catch (...) {
+    FiaError() = "fia v5 bsnd workspace: unknown failure";
+  }
+  return -1;
+}
+
 extern "C" int64_t xinfer_cann_fia_vision_probe_workspace_size(
     int32_t device, void* out, void* q, void* k, void* v, const int64_t* endpoints,
     int64_t endpoint_count, const int64_t* dims, double scale) {
@@ -259,6 +300,21 @@ extern "C" int xinfer_cann_fia_v5_bnsd_bsnd_launch(
     int32_t device, void* out, void* workspace, int64_t workspace_bytes, void* q, void* k,
     void* v, void* drop, const int64_t* dims, double scale, int64_t inner_precise) {
   return BnsdLaunch(device, out, workspace, workspace_bytes, q, k, v, drop, dims, scale, inner_precise, true);
+}
+
+extern "C" int xinfer_cann_fia_v5_bsnd_launch(
+    int32_t device, void* out, void* workspace, int64_t workspace_bytes, void* q, void* k,
+    void* v, void* drop, const int64_t* dims, double scale, int64_t inner_precise) {
+  try {
+    xinfer::cann_fia_v5::RawBsndLaunch(device, out, workspace, workspace_bytes, q, k, v, drop,
+                                       dims, scale, inner_precise);
+    return 0;
+  } catch (const std::exception& error) {
+    FiaError() = std::string("fia v5 bsnd launch: ") + error.what();
+  } catch (...) {
+    FiaError() = "fia v5 bsnd launch: unknown failure";
+  }
+  return 1;
 }
 
 extern "C" int xinfer_cann_fia_vision_probe_launch(

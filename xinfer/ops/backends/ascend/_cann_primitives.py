@@ -384,7 +384,8 @@ def bnsd_pair():
         dims = (ctypes.c_int64 * 6)(int(b), int(h), int(m), int(d), int(hkv), int(l))
         size = query(q.get_device(), ctypes.c_void_p(out.data_ptr()), ctypes.c_void_p(q.data_ptr()),
                      ctypes.c_void_p(k.data_ptr()), ctypes.c_void_p(v.data_ptr()),
-                     ctypes.c_void_p(drop_mask.data_ptr()), dims, float(scale), int(inner_precise))
+                     ctypes.c_void_p(0 if drop_mask is None else drop_mask.data_ptr()),
+                     dims, float(scale), int(inner_precise))
         if size < 0:
             raise _failure(library, error, "cann_fia_v5_probe workspace")
         return int(size)
@@ -396,12 +397,63 @@ def bnsd_pair():
         status = launch(q.get_device(), ctypes.c_void_p(out.data_ptr()),
                         ctypes.c_void_p(workspace.data_ptr()), workspace.numel(),
                         ctypes.c_void_p(q.data_ptr()), ctypes.c_void_p(k.data_ptr()),
-                        ctypes.c_void_p(v.data_ptr()), ctypes.c_void_p(drop_mask.data_ptr()),
+                        ctypes.c_void_p(v.data_ptr()),
+                        ctypes.c_void_p(0 if drop_mask is None else drop_mask.data_ptr()),
                         dims, float(scale), int(inner_precise))
         if status:
             raise _failure(library, error, "cann_fia_v5_probe launch")
 
     return bnsd_query, bnsd_launch
+
+
+def bsnd_pair():
+    """``(query, launch)`` over the in-library masked BSND FIA V5 core, or ``None``.
+
+    Both ``q``/``out`` ``[B, M, H, D]`` and ``k``/``v`` ``[B, L, Hkv, D]`` use
+    contiguous token-major BSND memory (`inputLayout="BSND"`).
+    """
+    library = _load()
+    query = _symbol(library, "xinfer_cann_fia_v5_bsnd_workspace_size")
+    launch = _symbol(library, "xinfer_cann_fia_v5_bsnd_launch")
+    if query is None or launch is None:
+        return None
+    error = library.xinfer_cann_fia_v5_get_last_error
+    error.restype = ctypes.c_char_p
+    query.restype = ctypes.c_int64
+    query.argtypes = [ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                      ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int64),
+                      ctypes.c_double, ctypes.c_int64]
+    launch.restype = ctypes.c_int
+    launch.argtypes = [ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64,
+                       ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                       ctypes.POINTER(ctypes.c_int64), ctypes.c_double, ctypes.c_int64]
+
+    def bsnd_query(out, q, k, v, drop_mask, scale, inner_precise, sparse_mode=0):
+        b, m, h, d = q.shape
+        length, hkv = k.shape[1], k.shape[2]
+        dims = (ctypes.c_int64 * 6)(int(b), int(h), int(m), int(d), int(hkv), int(length))
+        size = query(q.get_device(), ctypes.c_void_p(out.data_ptr()), ctypes.c_void_p(q.data_ptr()),
+                     ctypes.c_void_p(k.data_ptr()), ctypes.c_void_p(v.data_ptr()),
+                     ctypes.c_void_p(0 if drop_mask is None else drop_mask.data_ptr()),
+                     dims, float(scale), int(inner_precise))
+        if size < 0:
+            raise _failure(library, error, "cann_fia_v5_bsnd workspace")
+        return int(size)
+
+    def bsnd_launch(out, workspace, q, k, v, drop_mask, scale, inner_precise, sparse_mode=0):
+        b, m, h, d = q.shape
+        length, hkv = k.shape[1], k.shape[2]
+        dims = (ctypes.c_int64 * 6)(int(b), int(h), int(m), int(d), int(hkv), int(length))
+        status = launch(q.get_device(), ctypes.c_void_p(out.data_ptr()),
+                        ctypes.c_void_p(workspace.data_ptr()), workspace.numel(),
+                        ctypes.c_void_p(q.data_ptr()), ctypes.c_void_p(k.data_ptr()),
+                        ctypes.c_void_p(v.data_ptr()),
+                        ctypes.c_void_p(0 if drop_mask is None else drop_mask.data_ptr()),
+                        dims, float(scale), int(inner_precise))
+        if status:
+            raise _failure(library, error, "cann_fia_v5_bsnd launch")
+
+    return bsnd_query, bsnd_launch
 
 
 def tnd_pair():

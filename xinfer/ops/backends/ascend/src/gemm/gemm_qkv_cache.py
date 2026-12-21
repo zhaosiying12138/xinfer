@@ -72,7 +72,7 @@ def rotate_fp32_append():
 
 
 def bias_rotate_fp32_append_m16():
-    """Add BF16 bias in FP32, rotate Q/K, append head-major K/V and store Q as [16, M, 128]."""
+    """Add BF16 bias in FP32, rotate Q/K, append head-major K/V and store token-major Q [16, 16, 128]."""
 
     @T.prim_func
     def main(qh: T.handle, kh: T.handle, vh: T.handle, ah: T.handle, bh: T.handle,
@@ -99,8 +99,8 @@ def bias_rotate_fp32_append_m16():
                         bc, sa = T.alloc_var("float32", init=b * c), T.alloc_var("float32", init=a * s)
                         lo, hi = _store_rne(ac - bs, "bfloat16"), _store_rne(bc + sa, "bfloat16")
                         if group < 16:
-                            query[group, row, col] = lo
-                            query[group, row, col + 64] = hi
+                            query[row, group, col] = lo
+                            query[row, group, col + 64] = hi
                         else:
                             key[group - 16, start + row, col] = lo
                             key[group - 16, start + row, col + 64] = hi
@@ -173,7 +173,7 @@ def build_programs():
 
 
 def bias_rotate_fp32_append_prefill():
-    """Rotate Q/K over four-row tiles, write Q as [16,rows,128] and append K/V as [2,capacity,128]."""
+    """Rotate Q/K over four-row tiles, write token-major Q [rows, 16, 128] and append K/V [2, capacity, 128]."""
 
     R = 4
     cores = 64
@@ -181,7 +181,7 @@ def bias_rotate_fp32_append_prefill():
     @T.prim_func
     def main(qh: T.handle, kh: T.handle, vh: T.handle, ah: T.handle, bh: T.handle,
              ch: T.handle, sh: T.handle, capacity: T.int64, start: T.int64, rows: T.int64):
-        query = T.match_buffer(qh, (16, rows, 128), "bfloat16")
+        query = T.match_buffer(qh, (rows, 16, 128), "bfloat16")
         key = T.match_buffer(kh, (2, capacity, 128), "bfloat16")
         value = T.match_buffer(vh, (2, capacity, 128), "bfloat16")
         accum = T.match_buffer(ah, (rows, 2560), "float32")
@@ -193,7 +193,7 @@ def bias_rotate_fp32_append_prefill():
             cs_ub = T.alloc_shared((R, 64), "float32")
             sn_ub = T.alloc_shared((R, 64), "float32")
             bias_ub = T.alloc_shared((2560,), "bfloat16")
-            q_ub = T.alloc_shared((16, R, 128), "bfloat16")
+            q_ub = T.alloc_shared((R, 16, 128), "bfloat16")
             k_ub = T.alloc_shared((2, R, 128), "bfloat16")
             v_ub = T.alloc_shared((2, R, 128), "bfloat16")
             T.annotate_buffer_versions({acc_ub: 2, cs_ub: 2, sn_ub: 2})
@@ -215,8 +215,8 @@ def bias_rotate_fp32_append_prefill():
                                 lo = T.cast(a * c - b * s, "bfloat16")
                                 hi = T.cast(b * c + a * s, "bfloat16")
                                 if group < 16:
-                                    q_ub[group, r, col] = lo
-                                    q_ub[group, r, col + 64] = hi
+                                    q_ub[r, group, col] = lo
+                                    q_ub[r, group, col + 64] = hi
                                 else:
                                     kv = group - 16
                                     k_ub[kv, r, col] = lo
@@ -226,7 +226,7 @@ def bias_rotate_fp32_append_prefill():
                                 column = 2304 + component
                                 z = acc_ub[r, column] + T.cast(bias_ub[column], "float32")
                                 v_ub[component // 128, r, component % 128] = T.cast(z, "bfloat16")
-                    T.copy(q_ub, query[:, r0 : r0 + R, :])
+                    T.copy(q_ub, query[r0 : r0 + R, :, :])
                     for h in range(2):
                         T.copy(k_ub[h, 0:R, :], key[h, start + r0 : start + r0 + R, :])
                         T.copy(v_ub[h, 0:R, :], value[h, start + r0 : start + r0 + R, :])

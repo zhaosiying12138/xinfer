@@ -470,9 +470,8 @@ class CannAction:
                     (activation.shape[0], n),
                     (torch.float32,),
                 )
-                # BNSD [H, M, D] -- the kernel writes the head-major layout
-                # the ACLNN FIA query consumes, so the attention transpose is a view.
-                query = x.new_empty((num_heads, 16, head_dim))
+                # Token-major BSND [16, 2048] ([M, H, D]) -- matches the packed OpSpec return directly.
+                query = x.new_empty((16, num_heads * head_dim))
                 self._qkv_bias_rope_m16(
                     query, k_cache, v_cache, projected, bias, cos, sin, int(start)
                 )
@@ -654,7 +653,7 @@ class CannAction:
     ):
         """Project BF16 rows, apply FP32 bias and RoPE, and append BF16 K/V.
 
-        Return packed query rows ``[M, H*D]`` from both native and composed finishes.
+        Return packed query rows ``[M, H*D]`` directly in physical token-major BSND order.
         """
         m, n = self._check_qkv(
             x,
@@ -686,25 +685,23 @@ class CannAction:
                 and m % 4 == 0 and m > 16
                 and all(t.is_contiguous() for t in (projected, bias, cos, sin, k_cache, v_cache))
             ):
-                # The fused kernel writes Q in [H, M, D] order.
-                query = x.new_empty((num_heads, m, head_dim))
+                # Fused prefill kernel writes Q directly in token-major BSND [M, H, D] ([M, H*D]).
+                query = x.new_empty((m, num_heads * head_dim))
                 self._qkv_bias_rope_prefill(query, k_cache, v_cache, projected, bias, cos, sin, int(start))
-                return query.transpose(0, 1).reshape(m, num_heads * head_dim)
+                return query
             if (
                 (m, n, x.shape[1], num_heads, num_kv_heads, head_dim, start)
                 == (16, 2560, 1024, 16, 2, 128, 768)
                 and bias is not None and bias.dtype == torch.bfloat16 and cos.shape == (16, 64)
                 and all(t.is_contiguous() for t in (projected, bias, cos, sin, k_cache, v_cache))
             ):
-                # The fused M16 epilogue rides the NV-named entry's cache-append
-                # form: input=FP32 accumulator, q/k_weight=K/V caches,
-                # rotary=start row, epsilon=0 (weight is not re-read).
-                query = x.new_empty((num_heads, m, head_dim))
+                # Fused M16 epilogue writes Q directly in token-major BSND [16, 2048].
+                query = x.new_empty((m, num_heads * head_dim))
                 CORE.action_qkv_gemm_norm_rope(
                     query, projected, weight, bias, k_cache, v_cache, cos, sin,
                     int(start), 0.0,
                 )
-                return query.transpose(0, 1).reshape(m, num_heads * head_dim)
+                return query
             if (
                 callable(self._qkv_bias_rope_m16)
                 and (m, n, x.shape[1], num_heads, num_kv_heads, head_dim)
@@ -712,9 +709,9 @@ class CannAction:
                 and bias is not None and bias.dtype == torch.bfloat16 and cos.shape == (16, 64)
                 and all(t.is_contiguous() for t in (projected, bias, cos, sin, k_cache, v_cache))
             ):
-                query = x.new_empty((num_heads, m, head_dim))
+                query = x.new_empty((m, num_heads * head_dim))
                 self._qkv_bias_rope_m16(query, k_cache, v_cache, projected, bias, cos, sin, int(start))
-                return query.transpose(0, 1).reshape(m, num_heads * head_dim)
+                return query
             y = projected if bias is None else projected + bias.float()
             return self._write_qkv(
                 y,

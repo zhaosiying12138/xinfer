@@ -89,6 +89,11 @@ class CannAttention:
             self._bnsd_query, self._bnsd_launch = bnsd if bnsd else (None, None)
             self._tnd_query, self._tnd_launch = tnd if tnd else (None, None)
         self._bsnd_output = _native.BRIDGE.bnsd_pair(bsnd_output=True)
+        self._bsnd_pair = _native.BRIDGE.bsnd_pair()
+        if self._bsnd_pair is None:
+            from xinfer.ops.backends.ascend import _cann_primitives
+
+            self._bsnd_pair = _cann_primitives.bsnd_pair()
         self._buffers = {}
         self._lock = Lock()
 
@@ -129,7 +134,7 @@ class CannAttention:
 
     def prefix_kvcache_attention(self, q, k_cache, v_cache, prefix_len, new_pos, *, flash_mask=None, scale=None,
                                 return_bnsd=False):
-        """Return packed [B,M,H*D], or the native buffer for the internal gated-attention store."""
+        """Return packed [B,M,H*D], or the native BNSD buffer for the internal gated-attention store."""
         _check_qkv(q, k_cache, v_cache, 4)
         batch, rows, heads, dim = q.shape
         length = k_cache.shape[1]
@@ -141,11 +146,12 @@ class CannAttention:
             _check_tensor(flash_mask, q, "flash_mask", (batch, 1, length, 2), torch.int32)
         scale = _scale(scale, dim)
         if (
-            _split_kv_decode is not None
+            not return_bnsd
+            and _split_kv_decode is not None
             and _split_kv_decode.applies(q, k_cache, v_cache, prefix_len, new_pos, flash_mask, scale)
         ):
             return _split_kv_decode.prefix_kvcache_attention(
-                q, k_cache, v_cache, prefix_len, new_pos, flash_mask, scale, return_bnsd
+                q, k_cache, v_cache, prefix_len, new_pos, flash_mask, scale
             )
         key = self._key("cache", q, k_cache, scale)
 
@@ -205,11 +211,26 @@ class CannAttention:
     def causal_attention(self, q, k, v, *, scale=None):
         """Attend causally over sequence-major BF16 [B,L,H,D] queries and grouped K/V."""
         _check_qkv(q, k, v, 4)
-        batch, length, _, dim = q.shape
+        batch, length, heads, dim = q.shape
         if k.shape[:2] != (batch, length):
             raise ValueError("causal attention requires matching query and key batch and sequence lengths")
         scale = _scale(scale, dim)
         key = self._key("causal", q, k, scale)
+        bsnd_pair = getattr(self, "_bsnd_pair", None)
+        if bsnd_pair is not None:
+            # Native BSND FIA path (Ascend-only): consumes contiguous sequence-major Q [B, L, H, D]
+            # and writes contiguous [B, L, H, D] directly, avoiding both Q and output transpose copies.
+            query = q if q.is_contiguous() else q.contiguous()
+            keys = k if k.is_contiguous() else k.contiguous()
+            values = v if v.is_contiguous() else v.contiguous()
+            with self._lock:
+                # CANN 9.1.1 rejected sparse causal modes for this GQA shape. Keep the dense causal mask.
+                drop_mask = self._warmed(
+                    ("mask", *key),
+                    lambda: torch.ones((batch, 1, length, length), dtype=torch.bool, device=q.device).triu(1),
+                )
+                out = q.new_empty((batch, length, heads, dim))
+                return self._run(query, keys, values, (*key, "BSND"), (drop_mask, scale, 0, 0), *bsnd_pair, out=out)
         query, keys, values = (t.transpose(1, 2).contiguous() for t in (q, k, v))
         with self._lock:
             # CANN 9.1.1 rejected sparse causal modes for this GQA shape. Keep the dense causal mask.

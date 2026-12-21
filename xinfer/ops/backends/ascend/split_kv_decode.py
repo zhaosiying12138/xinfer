@@ -100,7 +100,7 @@ def applies(q, k_cache, v_cache, prefix_len, new_pos, flash_mask, scale):
         or new_pos != _L - _M
     ):
         return False
-    # Input may have packed query rows or native head-major strides; the scan consumes dense head-major Q.
+    # Input arrives in contiguous token-major BSND [1, M, H, D] directly from QKV cache finish.
     if not (
         q.dtype == k_cache.dtype == v_cache.dtype == torch.bfloat16
         and q.device.type == "npu"
@@ -132,7 +132,7 @@ def applies(q, k_cache, v_cache, prefix_len, new_pos, flash_mask, scale):
     return True
 
 
-def prefix_kvcache_attention(q, k_cache, v_cache, prefix_len, new_pos, flash_mask, scale, return_bnsd):
+def prefix_kvcache_attention(q, k_cache, v_cache, prefix_len, new_pos, flash_mask, scale):
     """The decode-family route; ``applies`` must have accepted the call."""
     if torch.npu.is_current_stream_capturing():
         # the engine warms every route eagerly before capture; a first sight
@@ -142,23 +142,24 @@ def prefix_kvcache_attention(q, k_cache, v_cache, prefix_len, new_pos, flash_mas
     variant = _SCAN_VARIANT
     scan_name = f"split_kv_decode_scan_{variant}"
     call, err = _entry(scan_name, 6, (ctypes.c_int64, ctypes.c_int64))
-    row = not return_bnsd and _row_enabled()
+    row = _row_enabled()
     reduce_call, reduce_err = _entry(
         "split_kv_decode_reduce_token_major" if row else "split_kv_decode_reduce_head_major", 2, ())
     stream = torch.npu.current_stream(q.device).npu_stream
     pbuf = torch.empty(_P_SHAPE, dtype=torch.float32, device=q.device)
     out = torch.empty((_M, _H, _D) if row else (_H, _M, _D), dtype=q.dtype, device=q.device)
-    q_flat = q.transpose(1, 2).reshape(_H * _M, _D)
+    # Zero-copy BSND view when q arrives contiguous [1, M, H, D] from qkv_rope_kvcache.
+    q_bsnd = (q if q.is_contiguous() else q.contiguous()).view(_M, _H, _D)
     keys = k_cache.transpose(1, 2).reshape(_KVH * _L, _D)
     values = v_cache.transpose(1, 2).reshape(_KVH * _L, _D)
     fm = flash_mask.reshape(_L, 2)
     scale_bits = struct.unpack("<q", struct.pack("<f", _D**-0.5) + bytes(4))[0]
     # the single library's TVM-FFI faces serve first (the unified launch boundary); the
     # C-ABI launchers from the same library are the fallback below
-    if not _native.launch_kernel(scan_name, (q_flat, keys, values, fm, prefix_len, pbuf),
+    if not _native.launch_kernel(scan_name, (q_bsnd, keys, values, fm, prefix_len, pbuf),
                                  (int(new_pos), scale_bits)):
         status = call(
-            ctypes.c_void_p(q_flat.data_ptr()),
+            ctypes.c_void_p(q_bsnd.data_ptr()),
             ctypes.c_void_p(keys.data_ptr()),
             ctypes.c_void_p(values.data_ptr()),
             ctypes.c_void_p(fm.data_ptr()),
@@ -182,13 +183,9 @@ def prefix_kvcache_attention(q, k_cache, v_cache, prefix_len, new_pos, flash_mas
     _SEEN.add(("warm",))
     _debug("HIT", q, k_cache, flash_mask, new_pos, scale)
     if row:
-        # token-major [M, H, D] storage: [1, M, H*D] is a free view and k
-        # order (h*D + d ascending) matches the BNSD A-load exactly.
+        # Token-major [M, H, D] storage: [1, M, H*D] is a zero-copy view feeding 2D projections directly.
         return out.view(1, _M, _H * _D)
-    out = out.view(1, _H, _M, _D)
-    if return_bnsd:
-        return out
-    return out.transpose(1, 2).reshape(1, _M, _H * _D)
+    return out.view(1, _H, _M, _D).transpose(1, 2).reshape(1, _M, _H * _D)
 
 
 _SEEN = set()

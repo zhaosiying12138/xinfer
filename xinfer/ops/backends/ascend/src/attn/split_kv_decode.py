@@ -17,11 +17,11 @@
 
 """Split-KV cache attention for Wall-OSS (B1, H16, KV2, M16, D128, KV length 784).
 
-The scan consumes dense head-major Q/K/V. It splits 784 keys into seven
-128-key tiles, sliding the last back to the end of the cache and masking any
-overlap. A key is visible only if it belongs to the prefix or new-key window
-and its LTS/UTE bounds include the query row. Each partial carries the FP32
-output accumulator, row maximum and softmax sum for the reducer.
+The scan consumes token-major BSND Q [M, H, D] and dense head-major K/V. It splits
+784 keys into seven 128-key tiles, sliding the last back to the end of the cache
+and masking any overlap. A key is visible only if it belongs to the prefix or
+new-key window and its LTS/UTE bounds include the query row. Each partial carries
+the FP32 output accumulator, row maximum and softmax sum for the reducer.
 
 The per-query-tile schedule launches one block per (KV head, Q tile, KV chunk);
 the other schedule loops over Q tiles within a block. The two reducers write
@@ -58,7 +58,7 @@ def scan(tile_per_block: bool):
         new_pos: T.int64,
         scale_bits: T.int64,
     ):
-        Q = T.match_buffer(qh, (HEADS * QUERIES, WIDTH), "bfloat16")
+        Q = T.match_buffer(qh, (QUERIES, HEADS, WIDTH), "bfloat16")
         K = T.match_buffer(kh, (KVHEADS * KEYS, WIDTH), "bfloat16")
         V = T.match_buffer(vh, (KVHEADS * KEYS, WIDTH), "bfloat16")
         FM = T.match_buffer(fmh, (KEYS, 2), "int32")
@@ -123,8 +123,12 @@ def scan(tile_per_block: bool):
                         )
             for tile in T.serial(TILES if not tile_per_block else 1):
                 tl = tile_fixed if tile_per_block else tile
-                q_row0 = T.cast((kv * 8 + tl * 4) * QUERIES, "int32")
-                T.copy(Q[q_row0 : q_row0 + 64, 0:WIDTH], q_l1)
+                h0 = T.cast(kv * 8 + tl * 4, "int32")
+                for h_local in range(4):
+                    T.copy(
+                        Q[0:QUERIES, h0 + h_local, 0:WIDTH],
+                        q_l1[h_local * QUERIES : (h_local + 1) * QUERIES, 0:WIDTH],
+                    )
                 T.gemm(q_l1, k_l1, qk_cc, transpose_B=True, clear_accum=True)
                 T.dual_copy(qk_cc, s_ub)
                 with T.SimdVF():

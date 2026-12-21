@@ -60,7 +60,11 @@ def test_cache_attention_returns_packed_rows_from_decode_or_fia(monkeypatch, new
     names = ["split_kv_decode_scan_tile_per_block", "split_kv_decode_reduce_token_major"] if new_pos == 768 else ["fia"]
     assert [name for name, _ in launches] == names
     query, keys, values = launches[0][1][:3]
-    torch.testing.assert_close(query.reshape(1, 16, 16, 128), q.transpose(1, 2), atol=0, rtol=0)
+    if new_pos == 768:
+        assert query.data_ptr() == q.data_ptr()
+        torch.testing.assert_close(query.reshape(1, 16, 16, 128), q, atol=0, rtol=0)
+    else:
+        torch.testing.assert_close(query.reshape(1, 16, 16, 128), q.transpose(1, 2), atol=0, rtol=0)
     assert keys.data_ptr() == k.data_ptr() and values.data_ptr() == v.data_ptr()
     torch.testing.assert_close(result, q.flatten(2), atol=0, rtol=0)
     assert result.is_contiguous()

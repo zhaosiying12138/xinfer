@@ -190,7 +190,6 @@ def test_m16_qkv_native_and_composed_finishes_both_return_packed_rows(monkeypatc
     width = q_width + 2 * kv_width
     projected = torch.arange(rows, dtype=torch.float32)[:, None] + torch.arange(width) / 32
     expected_q, expected_k, expected_v = projected.bfloat16().split((q_width, kv_width, kv_width), dim=1)
-    expected_head_major_q = expected_q.view(rows, heads, head_dim).transpose(0, 1)
     expected_k = expected_k.view(rows, kv_heads, head_dim).transpose(0, 1)
     expected_v = expected_v.view(rows, kv_heads, head_dim).transpose(0, 1)
     calls = []
@@ -204,7 +203,8 @@ def test_m16_qkv_native_and_composed_finishes_both_return_packed_rows(monkeypatc
         calls.append(name)
         assert scalars == (start + rows, start)
         q, keys, values, *_ = tensors
-        q.view(heads, rows, head_dim).copy_(expected_head_major_q)
+        assert q.is_contiguous() and q.shape == (rows, q_width)
+        q.copy_(expected_q)
         keys[:, start:].copy_(expected_k)
         values[:, start:].copy_(expected_v)
 

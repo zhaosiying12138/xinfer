@@ -127,7 +127,7 @@ def warmup(lib_key: str) -> bool:
 
     The AOT first-call loss: a kernel launched for the first time inside an NPU graph capture can
     silently not execute. Glue routes call ``warmup`` before their first launch per (library,
-    stream) and refuse to run cold inside a capture, exactly like the fia_fuse/gqa-glue knives did.
+    stream) and refuse to run cold inside a capture, matching the fia_fuse/gqa-glue routes.
     """
     return lib_key in _WARMED
 
@@ -462,6 +462,15 @@ class RawBridge:
             return None
         return _fia_pair(pair, bnsd=True)
 
+    def bsnd_pair(self):
+        """``(query, launch)`` for token-major BSND Q/K/V inputs and BSND output, if provided by the library."""
+        pair = self._pair("xinfer_cann_fia_v5_bsnd_workspace_size",
+                          "xinfer_cann_fia_v5_bsnd_launch",
+                          "xinfer_cann_fia_v5_get_last_error")
+        if pair is None:
+            return None
+        return _fia_bsnd_pair(pair)
+
     def tnd_pair(self):
         """``(query, launch)`` over the packed TND FIA vision composition."""
         pair = self._pair("xinfer_cann_fia_vision_probe_workspace_size",
@@ -585,7 +594,8 @@ def _fia_pair(pair, *, bnsd: bool):
             # mode, so sparse_mode is accepted and dropped.
             size = query(q.get_device(), ctypes.c_void_p(out.data_ptr()), ctypes.c_void_p(q.data_ptr()),
                          ctypes.c_void_p(k.data_ptr()), ctypes.c_void_p(v.data_ptr()),
-                         ctypes.c_void_p(drop_mask.data_ptr()), dims, float(scale), int(inner_precise))
+                         ctypes.c_void_p(0 if drop_mask is None else drop_mask.data_ptr()),
+                         dims, float(scale), int(inner_precise))
             if size < 0:
                 raise RuntimeError(f"fia v5 workspace: {error().decode('utf-8', 'replace')}")
             return int(size)
@@ -597,7 +607,8 @@ def _fia_pair(pair, *, bnsd: bool):
             status = launch(q.get_device(), ctypes.c_void_p(out.data_ptr()),
                             ctypes.c_void_p(workspace.data_ptr()), workspace.numel(),
                             ctypes.c_void_p(q.data_ptr()), ctypes.c_void_p(k.data_ptr()),
-                            ctypes.c_void_p(v.data_ptr()), ctypes.c_void_p(drop_mask.data_ptr()),
+                            ctypes.c_void_p(v.data_ptr()),
+                            ctypes.c_void_p(0 if drop_mask is None else drop_mask.data_ptr()),
                             dims, float(scale), int(inner_precise))
             if status:
                 raise RuntimeError(f"fia v5 launch: {error().decode('utf-8', 'replace')}")
@@ -639,6 +650,46 @@ def _fia_pair(pair, *, bnsd: bool):
             raise RuntimeError(f"fia vision launch: {error().decode('utf-8', 'replace')}")
 
     return tnd_query, tnd_launch
+
+
+def _fia_bsnd_pair(pair):
+    query, launch, error = pair
+    error.restype = ctypes.c_char_p
+    query.restype = ctypes.c_int64
+    query.argtypes = [ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                      ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int64),
+                      ctypes.c_double, ctypes.c_int64]
+    launch.restype = ctypes.c_int
+    launch.argtypes = [ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64,
+                       ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                       ctypes.POINTER(ctypes.c_int64), ctypes.c_double, ctypes.c_int64]
+
+    def bsnd_query(out, q, k, v, drop_mask, scale, inner_precise=0, sparse_mode=0):
+        b, m, h, d = q.shape
+        length, hkv = k.shape[1], k.shape[2]
+        dims = (ctypes.c_int64 * 6)(int(b), int(h), int(m), int(d), int(hkv), int(length))
+        size = query(q.get_device(), ctypes.c_void_p(out.data_ptr()), ctypes.c_void_p(q.data_ptr()),
+                     ctypes.c_void_p(k.data_ptr()), ctypes.c_void_p(v.data_ptr()),
+                     ctypes.c_void_p(0 if drop_mask is None else drop_mask.data_ptr()),
+                     dims, float(scale), int(inner_precise))
+        if size < 0:
+            raise RuntimeError(f"fia v5 bsnd workspace: {error().decode('utf-8', 'replace')}")
+        return int(size)
+
+    def bsnd_launch(out, workspace, q, k, v, drop_mask, scale, inner_precise=0, sparse_mode=0):
+        b, m, h, d = q.shape
+        length, hkv = k.shape[1], k.shape[2]
+        dims = (ctypes.c_int64 * 6)(int(b), int(h), int(m), int(d), int(hkv), int(length))
+        status = launch(q.get_device(), ctypes.c_void_p(out.data_ptr()),
+                        ctypes.c_void_p(workspace.data_ptr()), workspace.numel(),
+                        ctypes.c_void_p(q.data_ptr()), ctypes.c_void_p(k.data_ptr()),
+                        ctypes.c_void_p(v.data_ptr()),
+                        ctypes.c_void_p(0 if drop_mask is None else drop_mask.data_ptr()),
+                        dims, float(scale), int(inner_precise))
+        if status:
+            raise RuntimeError(f"fia v5 bsnd launch: {error().decode('utf-8', 'replace')}")
+
+    return bsnd_query, bsnd_launch
 
 
 BRIDGE = RawBridge()

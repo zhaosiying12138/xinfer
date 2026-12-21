@@ -394,6 +394,13 @@ class CannProjection:
         row_scale=None,
     ):
         """Project `[M,K]` by NK weights, apply the FP32 epilogue, and return BF16."""
+        # Normalize transposed 2-D weights (such as Wall-OSS-0.5 action ``layer.o_t.t()`` and
+        # ``layer.down_t.t()``) once per source weight owner so all downstream 2-D Cube fastpaths
+        # (including ``action_gemm_m16``) see a contiguous ``[N, K]`` tensor without modifying
+        # shared model code.
+        if (torch.is_tensor(weight) and weight.ndim == 2
+                and weight.device.type == "npu" and weight.dtype == torch.bfloat16):
+            weight = self._stable_contiguous(weight)
         # TORCH_DOWN/DOWN, disjoint from MX8/SMALLM shapes.
         if ((G2112_FLAGS["DOWN"] or G2112_FLAGS["TORCH_DOWN"])
                 and bias is None and activation is None and residual is None

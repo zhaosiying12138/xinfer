@@ -115,13 +115,13 @@ def _fia(bnsd: bool):
 def cann_fia_v5_probe_workspace_size(out, q, k, v, drop_mask, scale, inner_precise=2, sparse_mode=0):
     pair = _fia(True)
     _require(pair is not None, "cann_fia_v5: the bridge is not in this build")
-    return pair[0](out, q, k, v, drop_mask, scale, sparse_mode, inner_precise)
+    return pair[0](out, q, k, v, drop_mask, scale, inner_precise, sparse_mode)
 
 
 def cann_fia_v5_probe(out, workspace, q, k, v, drop_mask, scale, inner_precise=2, sparse_mode=0):
     pair = _fia(True)
     _require(pair is not None, "cann_fia_v5: the bridge is not in this build")
-    return pair[1](out, workspace, q, k, v, drop_mask, scale, sparse_mode, inner_precise)
+    return pair[1](out, workspace, q, k, v, drop_mask, scale, inner_precise, sparse_mode)
 
 
 def cann_fia_vision_probe_workspace_size(out, q, k, v, endpoints, scale):
@@ -148,13 +148,11 @@ def gemm_qkv_cache_bias_rope_m16(out, key, value, accumulator, bias, cosine, sin
     """
     lib = _native.core_library()
     _require(lib is not None, "gemm_qkv_cache: no core library")
-    # The .cc's Prepare contract (gemm_qkv_cache.cc): a packed 2-D [16, 2048] Q
-    # or the BNSD form -- 3-D [16, 16, 128], the head-major [H, M, D] order
-    # the kernel writes so the ACLNN FIA query needs no per-call transpose copy.
+    # Physical token-major BSND Q: packed 2-D [16, 2048] or 3-D [16, 16, 128] ([M, H, D]).
     _require(out.dtype == torch.bfloat16 and out.is_contiguous()
              and ((out.ndim == 2 and tuple(out.shape) == (16, 2048))
                   or (out.ndim == 3 and tuple(out.shape) == (16, 16, 128))),
-             "M16 QKV epilogue requires a contiguous BF16 [16,2048] or BNSD [16,16,128] output")
+             "M16 QKV epilogue requires a contiguous BF16 [16,2048] or BSND [16,16,128] output")
     _require(key.ndim == 3 and value.ndim == 3 and key.shape == value.shape
              and key.is_contiguous() and value.is_contiguous() and start >= 0,
              "M16 QKV epilogue requires dense matching head-major caches")
@@ -180,14 +178,12 @@ def gemm_qkv_cache_bias_rope_prefill(out, key, value, accumulator, bias, cosine,
     _require(lib is not None, "gemm_qkv_cache: no core library")
     rows = accumulator.shape[0]
     _require(rows % 4 == 0 and rows > 0, "prefill QKV epilogue requires rows % 4 == 0")
-    # The .cc's Prepare contract: a packed [rows, 2048] Q or the r7 BNSD form --
-    # 3-D [16, rows, 128], the head-major layout the prefill causal attention
-    # consumes (the callers have allocated this form since the walloss r7).
+    # Physical token-major BSND Q: packed 2-D [rows, 2048] or 3-D [rows, 16, 128] ([M, H, D]).
     _require(out.dtype == torch.bfloat16 and out.is_contiguous()
              and ((out.ndim == 2 and out.shape[0] == rows and out.shape[1] == 2048)
-                  or (out.ndim == 3 and out.shape[0] == 16 and out.shape[1] == rows
+                  or (out.ndim == 3 and out.shape[0] == rows and out.shape[1] == 16
                       and out.shape[2] == 128)),
-             "prefill QKV epilogue requires a contiguous BF16 [rows,2048] or BNSD [16,rows,128] output")
+             "prefill QKV epilogue requires a contiguous BF16 [rows,2048] or BSND [rows,16,128] output")
     _require(key.ndim == 3 and value.ndim == 3 and key.shape == value.shape
              and key.is_contiguous() and value.is_contiguous() and start >= 0,
              "prefill QKV epilogue requires dense matching head-major caches")
