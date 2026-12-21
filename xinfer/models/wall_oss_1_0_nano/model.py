@@ -86,6 +86,7 @@ class WallOSS10Nano(WallXQwen35):
     action expert: ``FlowHead``, the action stage with RTC and the processing.
     """
 
+    batch_axes = {"action_positions": 1}
     rope_inputs = {
         **WallXQwen35.rope_inputs,
         "action_positions": ("action_rope_cos", "action_rope_sin"),
@@ -160,11 +161,12 @@ class WallOSS10Nano(WallXQwen35):
             self.config.max_seq_length - self.config.action_horizon)}
 
     def capabilities(self) -> Capabilities:
-        """One request per dispatch in every stage; ``config.num_steps`` Euler steps."""
+        """Vision and prefill run B1; the optimized action stage supports zero-wait B1/B2/B4 batching."""
         stage_ops = self.stage_ops
         if self.numerics == "optimized":
             stage_ops = dict(OPTIMIZED_STAGE_OPS, vision=self.vision.stage_ops, prefill=self.prefill_stack.stage_ops)
-        return Capabilities(batch_sizes={"vision": (1,), "prefill": (1,), "action": (1,)},
+        batches = (1, 2, 4) if self.numerics == "optimized" else (1,)
+        return Capabilities(batch_sizes={"vision": (1,), "prefill": (1,), "action": batches},
                             num_steps=self.config.num_steps, stage_ops=stage_ops)
 
     def action_outputs(self, batch):
@@ -199,7 +201,8 @@ class WallOSS10Nano(WallXQwen35):
         kv = x["prompt_kv"]
         if self.numerics == "optimized":
             cos, sin = self.compact_rope(x, "action_positions")
-            self.action(x, kv, cos[0], sin[0], batch.out["predict_action_norm"])
+            self.action(x, kv, cos if batch.batch_size > 1 else cos[0],
+                        sin if batch.batch_size > 1 else sin[0], batch.out["predict_action_norm"])
             return
         noise, dof = x["noise"].to(torch.float32), x["dof_mask"].to(torch.float32)
         times = torch.linspace(0.0, 1.0, c.num_steps + 1, device=noise.device, dtype=torch.float32)

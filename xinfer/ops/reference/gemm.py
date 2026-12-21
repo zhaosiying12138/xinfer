@@ -323,10 +323,18 @@ def qkv_norm_split(packed: torch.Tensor, q_weight: torch.Tensor, k_weight: torch
 def qkv_norm_rope_kvcache(x: torch.Tensor, weight: torch.Tensor, q_weight: torch.Tensor, k_weight: torch.Tensor,
                           cos: torch.Tensor, sin: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor,
                           start: int, num_heads: int, num_kv_heads: int, head_dim: int, eps: float) -> torch.Tensor:
-    """Project rows, normalize/rotate Q/K, append K/V, and return packed ``[M, HD + G]`` Q/gate.
+    """Project 2-D ``[M, K]`` or 3-D ``[B, M, K]`` rows, normalize/rotate Q/K, append K/V, and return packed Q/gate.
 
-    This reference and CUDA keep packed rows. An Ascend fused implementation may return
-    ``(q[1, H, M, D], gate[1, M, G])`` instead; model callers distinguish the tuple form.
+    This reference and CUDA keep packed rows (``[M, HD + G]`` or ``[B, M, HD + G]``). An Ascend fused
+    implementation may return ``(q[B, H, M, D], gate[B, M, G])`` instead; model callers distinguish the tuple.
     """
-    return _qk_norm_rope_kvcache(x.float() @ weight.float().t(), x.dtype, q_weight, k_weight, cos, sin, k_cache,
-                                 v_cache, start, num_heads, num_kv_heads, head_dim, eps)
+    if x.ndim == 2:
+        return _qk_norm_rope_kvcache(x.float() @ weight.float().t(), x.dtype, q_weight, k_weight, cos, sin, k_cache,
+                                     v_cache, start, num_heads, num_kv_heads, head_dim, eps)
+    b, m, k = x.shape
+    y_all = x.reshape(b * m, k).float() @ weight.float().t()
+    return torch.stack([
+        _qk_norm_rope_kvcache(y_all[bi * m:(bi + 1) * m], x.dtype, q_weight, k_weight, cos[bi], sin[bi],
+                              k_cache[bi], v_cache[bi], start, num_heads, num_kv_heads, head_dim, eps)
+        for bi in range(b)
+    ], dim=0)

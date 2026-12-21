@@ -358,3 +358,32 @@ def test_derive_stage_inputs_caches_mrope_tables_outside_stage_graphs(tiny_optim
     derived2 = tiny_optimized.derive_stage_inputs(cpu_in, dev_in)
     assert derived1["rope_cos"].data_ptr() == derived2["rope_cos"].data_ptr()
     assert derived1["action_rope_cos"].data_ptr() == derived2["action_rope_cos"].data_ptr()
+
+
+def test_optimized_action_batch_b2_matches_individual_requests(tiny_optimized):
+    from xinfer.models.interface import StageBatch
+
+    in0 = _inputs(tiny_optimized, rtc_delay=0)
+    in1 = _inputs(tiny_optimized, rtc_delay=3)
+    in1["noise"] = in1["noise"] * 0.5 + 0.1
+    with torch.no_grad():
+        for item in (in0, in1):
+            item["image_embeds"] = _run(tiny_optimized, "vision", item)["image_embeds"]
+            item["prompt_kv"] = _run(tiny_optimized, "prefill", item)["prompt_kv"]
+        ref0 = _run(tiny_optimized, "action", dict(in0))["predict_action_norm"]
+        ref1 = _run(tiny_optimized, "action", dict(in1))["predict_action_norm"]
+        batched = {
+            "prompt_kv": torch.cat([in0["prompt_kv"], in1["prompt_kv"]], dim=2),
+            "noise": torch.cat([in0["noise"], in1["noise"]], dim=0),
+            "dof_mask": torch.cat([in0["dof_mask"], in1["dof_mask"]], dim=0),
+            "dof_mask_all": in0["dof_mask_all"] and in1["dof_mask_all"],
+            "padding_action": torch.cat([in0["padding_action"], in1["padding_action"]], dim=0),
+            "action_mask": torch.cat([in0["action_mask"], in1["action_mask"]], dim=0),
+            "action_positions": torch.cat([in0["action_positions"], in1["action_positions"]], dim=1),
+            "inference_delay": torch.tensor([0, 3], dtype=torch.int64),
+            "rtc_actions": torch.cat([torch.zeros_like(in1["rtc_actions"]), in1["rtc_actions"]], dim=0),
+        }
+        out_b2 = torch.empty((2, H, D), dtype=torch.float32)
+        tiny_optimized.denoise(StageBatch("action", 2, batched, {"predict_action_norm": out_b2}))
+    torch.testing.assert_close(out_b2[0:1], ref0, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(out_b2[1:2], ref1, rtol=1e-4, atol=1e-4)

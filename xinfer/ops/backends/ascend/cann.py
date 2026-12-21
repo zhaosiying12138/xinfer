@@ -131,6 +131,13 @@ def qkv_norm_rope_kvcache(x, weight, q_weight, k_weight, cos, sin, k_cache, v_ca
     The reference casts the whole weight to FP32 on every call, which at `[5120, 1024]` is a 21 MB conversion inside
     the action stage's denoise loop; the official linear takes the BF16 weight as stored and accumulates in FP32.
     """
-    projected = _npu_linear(x, weight).float()
-    return _qk_norm_rope_kvcache(projected, x.dtype, q_weight, k_weight, cos, sin, k_cache, v_cache, start,
-                                 num_heads, num_kv_heads, head_dim, eps)
+    projected = _npu_linear(_rows(x), weight).float()
+    if x.ndim == 2:
+        return _qk_norm_rope_kvcache(projected, x.dtype, q_weight, k_weight, cos, sin, k_cache, v_cache, start,
+                                     num_heads, num_kv_heads, head_dim, eps)
+    b, m = x.shape[:2]
+    return torch.stack([
+        _qk_norm_rope_kvcache(projected[bi * m:(bi + 1) * m], x.dtype, q_weight, k_weight, cos[bi], sin[bi],
+                              k_cache[bi], v_cache[bi], start, num_heads, num_kv_heads, head_dim, eps)
+        for bi in range(b)
+    ], dim=0)

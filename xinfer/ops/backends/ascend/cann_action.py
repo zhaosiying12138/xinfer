@@ -9,6 +9,7 @@ from threading import Lock
 import torch
 import torch.nn.functional as F
 from xinfer.ops.backends.ascend import _native
+from xinfer.ops.backends.ascend._cann_action_batch import dispatch_qkv_norm_rope_kvcache_batch
 from xinfer.ops.backends.ascend.core import CORE
 
 
@@ -488,7 +489,12 @@ class CannAction:
         head_dim,
         eps,
     ):
-        """Project BF16 rows into FP32, normalize and rotate Q/K, and append BF16 K/V."""
+        """Project 2-D or 3-D BF16 rows into FP32, normalize and rotate Q/K, and append BF16 K/V."""
+        if x.ndim == 3:
+            return dispatch_qkv_norm_rope_kvcache_batch(
+                self, _qkv_2b_cache_finish_pair, _check_tensor, x, weight, q_weight, k_weight,
+                cos, sin, k_cache, v_cache, start, num_heads, num_kv_heads, head_dim, eps,
+            )
         m, n = self._check_qkv(
             x,
             weight,

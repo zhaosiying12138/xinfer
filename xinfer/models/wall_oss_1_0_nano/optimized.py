@@ -1,4 +1,4 @@
-"""WALL-OSS-1.0-Nano on the CUDA backend's kernels (``numerics="optimized"``, the default).
+"""WALL-OSS-1.0-Nano on the CUDA and Ascend backends' kernels (``numerics="optimized"``, the default).
 
 The ViT and the prompt stream are the shared ``xinfer/models/wallx/optimized.py``. The action stage runs the steps
 of the reference composition (``numerics="reference"``, the wall-x model under autocast) on operators of
@@ -42,11 +42,10 @@ OPTIMIZED_STAGE_OPS = {
 
 
 class OptimizedAction(nn.Module):
-    """The action stream over the ``H`` action rows and the model's FP32 flow head.
+    """The action stream over the ``H`` action rows and the model's FP32 flow head (``B in {1, 2, 4}``).
 
     GEMM weights are ``[N, K]``; the output and down projections are stored ``[K, N]`` (``o_t``, ``down_t``).
-    ``prepare``
-    builds the modulation tables after the weights are loaded and releases the FP32 projections.
+    ``prepare`` builds the modulation tables after the weights are loaded and releases the FP32 projections.
 
     Args:
         config: ``WallOSS10NanoConfig`` of the checkpoint.
@@ -85,48 +84,56 @@ class OptimizedAction(nn.Module):
         """After loading, on the weights' device: the modulations of every step and norm, the step sizes on the
         host and the stacked input projection; then the FP32 projections are released.
 
-        Each step holds one FP32 view of shape ``[1, 3 * hidden]`` per norm.
-        The last step holds the modulation for pinned RTC rows.
+        ``modulations`` ``[steps + 1, norms, 1, 3·hidden]`` FP32: row ``k < steps`` holds every norm's modulation for
+        flow time ``t_k`` (the generated rows), row ``steps`` for flow time 1 (the pinned RTC rows).
         """
         head = self.flow_head
         times = self.times(head.w1.weight.device)
         conditions = head.condition(torch.cat((times[:-1], times.new_ones(1))))  # [steps + 1, cond] FP32
         mods = torch.stack([F.linear(conditions, p.weight, p.bias) for p in self.projections], dim=1)
-        mods = mods.unsqueeze(2).contiguous()
-        self.modulations = tuple(step.unbind(0) for step in mods.unbind(0))
+        self.modulations = mods[:, :, None].contiguous()
         self.host_steps = (times[1:] - times[:-1]).tolist()
         self.embed_weight = head.w1.weight[None].float().contiguous()
         del self.projections
 
     def forward(self, x, prompt_kv, cos, sin, out):
-        """Euler flow over the action rows; writes ``out`` ``[1, H, D]`` FP32 (inputs as in ``WallOSS10Nano.denoise``).
+        """Run the Euler flow steps and write ``out`` (single request or ``B in {2, 4}`` batch).
 
         Args:
-            x: The stage inputs.
-            prompt_kv: ``[full-attention layers, 2, 1, kv_heads, P, head_dim]`` BF16.
-            cos: FP32 ``[H, rotary_dim / 2]`` compact cosines of the action positions.
-            sin: FP32 ``[H, rotary_dim / 2]`` compact sines.
-            out: Output ``[1, H, D]`` FP32.
+            x: Stage input mapping (as in ``WallOSS10Nano.denoise``).
+            prompt_kv: ``[full-attention layers, 2, B, kv_heads, P, head_dim]`` BF16.
+            cos: FP32 ``[H, rotary_dim / 2]`` (``B == 1``) or ``[B, H, rotary_dim / 2]`` compact cosines.
+            sin: FP32 ``[H, rotary_dim / 2]`` (``B == 1``) or ``[B, H, rotary_dim / 2]`` compact sines.
+            out: Output ``[B, H, D]`` FP32.
         """
+
         c, ops, m = self.config, self.ops, self.config.model
         heads, kv_heads, d, eps = m.num_attention_heads, m.num_key_value_heads, m.head_dim, m.rms_norm_eps
         noise, dof = x["noise"].to(torch.float32), x["dof_mask"].to(torch.float32)
         rows, p = noise.shape[1], prompt_kv.shape[-2]
+        batch_size = prompt_kv.shape[2]
         dof_mask = padding = pinned = prefix = None
         if not x["dof_mask_all"]:
             dof_mask, padding = dof, x["padding_action"].to(torch.float32) - noise
         z = noise
         if "rtc_actions" in x:
-            pinned = x["inference_delay"].reshape(1).to(torch.int32)
+            pinned = x["inference_delay"].reshape(batch_size).to(torch.int32)
             prefix = x["rtc_actions"].to(torch.float32)
-            z = torch.where((torch.arange(rows, device=noise.device) < pinned)[None, :, None], prefix, noise)
+            row_idx = torch.arange(rows, device=noise.device)
+            mask_rows = ((row_idx < pinned)[None, :, None] if batch_size == 1
+                         else (row_idx[None, :] < pinned[:, None])[..., None])
+            z = torch.where(mask_rows, prefix, noise)
         cache = torch.empty((*prompt_kv.shape[:-2], p + rows, prompt_kv.shape[-1]), dtype=prompt_kv.dtype,
                             device=prompt_kv.device)
         cache[..., :p, :].copy_(prompt_kv)
-        flash_mask = column_ranges(x["action_mask"])
-        start = torch.full((1,), p, dtype=torch.int32, device=noise.device)
+        flash_mask = (column_ranges(x["action_mask"]) if batch_size == 1
+                      else torch.cat([column_ranges(x["action_mask"][b:b + 1]) for b in range(batch_size)], dim=0))
+        prefix_len = torch.full((batch_size,), p, dtype=torch.int32, device=noise.device)
         full = m.full_attention_layers
-        pinned_mods = self.modulations[c.num_steps]
+        step_table = (self.modulations if batch_size == 1
+                      else self.modulations.expand(-1, -1, batch_size, -1).contiguous())
+        pinned_mods = (self.modulations[c.num_steps] if batch_size == 1
+                       else self.modulations[c.num_steps].expand(-1, batch_size, -1).contiguous())
 
         def mod(step_mods, j, name="modulation"):
             """The modulation arguments of norm ``j``: the step's, and the pinned rows' with RTC."""
@@ -138,8 +145,10 @@ class OptimizedAction(nn.Module):
         gemm_glu_epilogue = ops.gemm_glu_epilogue
         identity_layer_norms_ = ops.identity_layer_norms_
         gated_residual_modulated_rms_norm = ops.gated_residual_modulated_rms_norm
+        cos_1 = (cos if cos.ndim == 2 else cos[0]) if batch_size == 1 else cos
+        sin_1 = (sin if sin.ndim == 2 else sin[0]) if batch_size == 1 else sin
         for step in range(c.num_steps):
-            mods = self.modulations[step]
+            mods = step_table[step]
             h = ops.flow_input_embed(z, self.embed_weight, extra=dof)
             branch = gate = None
             for i, layer in enumerate(self.layers):
@@ -149,21 +158,32 @@ class OptimizedAction(nn.Module):
                     else:
                         normed, gate_in, h = gated_residual_modulated_rms_norm(h, branch, gate, eps=eps,
                                                                                **mod(mods, 2 * i))
-                    keys, vals = cache[full.index(i), 0], cache[full.index(i), 1]  # [1, KV, P + H, D]
-                    packed = ops.qkv_norm_rope_kvcache(normed[0], layer.qkv, layer.q_norm, layer.k_norm, cos, sin,
-                                                       keys[0], vals[0], p, heads, kv_heads, d, eps)
+                    keys, vals = cache[full.index(i), 0], cache[full.index(i), 1]  # [B, KV, P + H, D]
+                    if batch_size == 1:
+                        packed = ops.qkv_norm_rope_kvcache(normed[0], layer.qkv, layer.q_norm, layer.k_norm,
+                                                           cos_1, sin_1, keys[0], vals[0], p, heads, kv_heads, d, eps)
+                    else:
+                        packed = ops.qkv_norm_rope_kvcache(normed, layer.qkv, layer.q_norm, layer.k_norm,
+                                                           cos_1, sin_1, keys, vals, p, heads, kv_heads, d, eps)
                     if isinstance(packed, tuple):
                         # Normalize the native head-major query to the OpSpec layout by view.
                         q_attn, gate_rows = packed
                         o = ops.gated_kvcache_attention(q_attn.transpose(1, 2), keys.transpose(1, 2),
-                                                        vals.transpose(1, 2), start, p, gate_rows,
+                                                        vals.transpose(1, 2), prefix_len, p, gate_rows,
                                                         flash_mask=flash_mask, scale=d ** -0.5)
-                    else:
+                    elif batch_size == 1:
                         o = ops.gated_kvcache_attention(packed[:, :heads * d].view(1, rows, heads, d),
-                                                        keys.transpose(1, 2), vals.transpose(1, 2), start, p,
+                                                        keys.transpose(1, 2), vals.transpose(1, 2), prefix_len, p,
                                                         packed[None, :, heads * d:], flash_mask=flash_mask,
                                                         scale=d ** -0.5)
-                    mixed = gemm_epilogue(o[0], layer.o_t.t())[None]
+                    else:
+                        o = ops.gated_kvcache_attention(packed[:, :, :heads * d].view(batch_size, rows, heads, d),
+                                                        keys.transpose(1, 2), vals.transpose(1, 2), prefix_len, p,
+                                                        packed[:, :, heads * d:], flash_mask=flash_mask,
+                                                        scale=d ** -0.5)
+                    mixed = (gemm_epilogue(o[0], layer.o_t.t())[None] if batch_size == 1
+                             else gemm_epilogue(o.reshape(batch_size * rows, heads * d), layer.o_t.t()).view(
+                                 batch_size, rows, -1))
                     normed, gate, h = gated_residual_modulated_rms_norm(h, mixed, gate_in, eps=eps,
                                                                         **mod(mods, 2 * i + 1))
                 elif branch is None:
@@ -175,8 +195,10 @@ class OptimizedAction(nn.Module):
                                                  **{**mod(mods, 2 * i, "input_modulation"),
                                                     **mod(mods, 2 * i + 1, "post_modulation")})
                     normed = branch
-                hidden = gemm_glu_epilogue(normed[0], layer.gate_up)
-                branch = gemm_epilogue(hidden, layer.down_t.t())[None]
+                hidden = gemm_glu_epilogue(normed[0] if batch_size == 1 else normed.reshape(batch_size * rows, -1),
+                                           layer.gate_up)
+                branch = (gemm_epilogue(hidden, layer.down_t.t())[None] if batch_size == 1
+                          else gemm_epilogue(hidden, layer.down_t.t()).view(batch_size, rows, -1))
             normed, _, h = gated_residual_modulated_rms_norm(h, branch, gate, eps=eps, **mod(mods, -1))
             z = ops.flow_velocity_euler(z, normed, self.flow_head.action_proj_back.weight, self.host_steps[step],
                                         dof_mask, padding, pinned, prefix)

@@ -231,9 +231,9 @@ _cuda_kernel_specs = (
            " post_modulation[B, 3K], eps, pinned_input_modulation=None, pinned_post_modulation=None,"
            " pinned_rows=None) -> gate  # residual and branch updated in place", norm.identity_layer_norms_),
     OpSpec("qkv_norm_rope_kvcache",
-           "qkv_norm_rope_kvcache(x[M, K], weight[(H + 2KV)D + G, K], q_weight[D], k_weight[D], cos[M, R/2],"
-           " sin, k_cache[KV, rows, D], v_cache, start, H, KV, D, eps) -> [M, HD + G],"
-           " or backend (q[1, H, M, D], gate[1, M, G])  # K/V written in place",
+           "qkv_norm_rope_kvcache(x[..., M, K], weight[(H + 2KV)D + G, K], q_weight[D], k_weight[D],"
+           " cos[..., M, R/2], sin, k_cache[..., KV, rows, D], v_cache, start, H, KV, D, eps)"
+           " -> [..., M, HD + G], or backend (q[B, H, M, D], gate[B, M, G])  # K/V written in place",
            gemm.qkv_norm_rope_kvcache),
     # Fused BF16 operators used by WALL-OSS-0.5.
     OpSpec("gemm_epilogue",

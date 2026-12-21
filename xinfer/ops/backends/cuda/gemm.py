@@ -508,10 +508,18 @@ def gemm_split(x, weight, split_size, *, row_scale=None):
 @register("qkv_norm_rope_kvcache", backend="cuda", deterministic=False, **NATIVE)
 def qkv_norm_rope_kvcache(x, weight, q_weight, k_weight, cos, sin, k_cache, v_cache, start, num_heads,
                           num_kv_heads, head_dim, eps):
-    return qkv_proj_rope(x.contiguous(), weight, cos=cos, sin=sin, rotary_dim=2 * cos.shape[-1],
+    norm = QkNorm(q_weight, k_weight, float(eps), zero_centered=True)
+    rot = 2 * cos.shape[-1]
+    if x.ndim == 3:
+        return torch.stack([
+            qkv_proj_rope(x[bi].contiguous(), weight, cos=cos[bi], sin=sin[bi], rotary_dim=rot,
+                          num_heads=num_heads, num_kv_heads=num_kv_heads, head_dim=head_dim,
+                          qk_norm=norm, kv_cache=(k_cache[bi], v_cache[bi], int(start)))
+            for bi in range(x.shape[0])
+        ], dim=0)
+    return qkv_proj_rope(x.contiguous(), weight, cos=cos, sin=sin, rotary_dim=rot,
                             num_heads=num_heads, num_kv_heads=num_kv_heads, head_dim=head_dim,
-                            qk_norm=QkNorm(q_weight, k_weight, float(eps), zero_centered=True),
-                            kv_cache=(k_cache, v_cache, int(start)))
+                            qk_norm=norm, kv_cache=(k_cache, v_cache, int(start)))
 
 
 @register("qkv_rope_kvcache", backend="cuda", deterministic=False, **NATIVE)
