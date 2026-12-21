@@ -113,6 +113,34 @@ def view_inputs(inputs) -> list:
     return views
 
 
+_QWEN_NUMBER_SPLITS = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}|"
+    r" ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|"
+    r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+)
+
+
+def _number_cache_supported(tokenizer) -> bool:
+    """Admit only the Qwen components whose ASCII numbers have independent pre-token boundaries."""
+    if type(getattr(tokenizer, "model", None)).__name__ != "BPE" or tokenizer.pre_tokenizer is None:
+        return False
+
+    def state(component):
+        return None if component is None else json.loads(component.__getstate__())
+
+    if state(tokenizer.normalizer) not in (None, {"type": "NFC"}):
+        return False
+    pre = state(tokenizer.pre_tokenizer)
+    post = state(tokenizer.post_processor)
+    byte_levels = [{"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": trim, "use_regex": False}
+                   for trim in (False, True)]
+    return (post is None or post in byte_levels) and any(
+        pre == {"type": "Sequence", "pretokenizers": [
+            {"type": "Split", "pattern": {"Regex": pattern}, "behavior": "Isolated", "invert": False}, byte]}
+        for pattern in _QWEN_NUMBER_SPLITS for byte in byte_levels)
+
+
 class SegmentTokenizer:
     """``tokenizer.encode(text, add_special_tokens=False).ids`` of a ``tokenizers.Tokenizer``, encoding the text
     between added tokens once.
@@ -124,15 +152,63 @@ class SegmentTokenizer:
 
     def __init__(self, tokenizer, cache_size: int = 256):
         self.added = {token.content: index for index, token in tokenizer.get_added_tokens_decoder().items()}
-        self._split = re.compile("(" + "|".join(map(re.escape, sorted(self.added, key=len, reverse=True))) + ")")
+        self._split = (re.compile("(" + "|".join(map(re.escape, sorted(self.added, key=len, reverse=True))) + ")")
+                       if self.added else None)
         self._encode = functools.lru_cache(cache_size)(
             lambda piece: tuple(tokenizer.encode(piece, add_special_tokens=False).ids))
+        # Repeated prompts reuse their complete token sequence.
+        self._whole = functools.lru_cache(cache_size)(self._encode_whole)
+        # Cross-platform (CUDA & Ascend): cache individual ASCII digit tokens on Qwen BPE tokenizers
+        # whose pre-tokenizer splits numbers at independent single-space boundaries.
+        self._cache_number_runs = _number_cache_supported(tokenizer)
+        self._num_run = re.compile(r"[0-9]+(?: [0-9]+)*")
+        self._num_token = functools.lru_cache(max(8 * cache_size, 4096))(
+            lambda token: tuple(tokenizer.encode(token, add_special_tokens=False).ids))
 
-    def __call__(self, text: str) -> list[int]:
+    def _num_ids(self, run: str) -> tuple[int, ...]:
+        """The ids of a single-space digit run, assembled from per-number tuples."""
+        out: list[int] = []
+        first = True
+        for number in run.split(" "):
+            out.extend(self._num_token(number if first else " " + number))
+            first = False
+        return tuple(out)
+
+    def _encode_piece(self, piece: str) -> tuple[int, ...]:
+        """Cache ASCII integer runs only at the admitted tokenizer's independent boundaries.
+
+        NFC cannot combine across the ASCII cuts. Qwen isolates each digit and a single preceding
+        space; multiple whitespace characters can split differently before a number and at piece end.
+        """
+        if self._cache_number_runs:
+            for m in self._num_run.finditer(piece):
+                run = m.group(0)
+                if len(run.split(" ")) < 4:
+                    continue
+                start, end = m.span()
+                if start and (piece[start - 1] != " " or (start > 1 and piece[start - 2].isspace())):
+                    continue
+                if end != len(piece) and piece[end] != "\n":
+                    continue
+                head, tail = piece[:start], piece[end:]
+                out: list[int] = []
+                if head:
+                    out.extend(self._encode(head))
+                out.extend(self._num_ids(run))
+                if tail:
+                    out.extend(self._encode(tail))
+                return tuple(out)
+        return self._encode(piece)
+
+    def _encode_whole(self, text: str) -> tuple[int, ...]:
         ids = []
-        for piece in self._split.split(text):
+        pieces = (text,) if self._split is None else self._split.split(text)
+        for piece in pieces:
             if piece in self.added:
                 ids.append(self.added[piece])
             elif piece:
-                ids.extend(self._encode(piece))
-        return ids
+                ids.extend(self._encode_piece(piece))
+        return tuple(ids)
+
+    def __call__(self, text: str) -> list[int]:
+        return list(self._whole(text))
