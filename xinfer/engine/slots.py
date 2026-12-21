@@ -92,6 +92,7 @@ class SlotPool:
         if size < 1:
             raise ValueError("slot pool size must be positive")
         self._slots = [_Slot(i) for i in range(size)]
+        self._releasing: list[_Slot] = []
         self._lock = threading.Lock()
 
     @property
@@ -153,9 +154,18 @@ class SlotPool:
             slot = self._check_locked(handle)
             if slot.state is not SlotState.ACTIVE:
                 raise StaleHandle(f"slot {handle.index} released twice")
-            slot.release_after = after
-            slot.state = SlotState.RELEASING
-            self._reclaim_locked()
+            if after is None:
+                slot.tensors.clear()
+                slot.release_after = None
+                slot.generation += 1
+                slot.state = SlotState.FREE
+                if self._releasing:
+                    self._reclaim_locked()
+            else:
+                slot.release_after = after
+                slot.state = SlotState.RELEASING
+                self._releasing.append(slot)
+                self._reclaim_locked()
 
     def in_use(self) -> int:
         """Number of slots not free (active or still releasing), after reclaiming completed releases."""
@@ -182,13 +192,20 @@ class SlotPool:
 
         A reclaimed slot's tensors are cleared and its generation advances, invalidating outstanding handles.
         """
-        for slot in self._slots:
-            if slot.state is not SlotState.RELEASING:
-                continue
+        if not self._releasing:
+            return
+        still_releasing = []
+        for slot in self._releasing:
             event = slot.release_after
-            if event is not None and not event.query():
+            if isinstance(event, (tuple, list)):
+                if any(ev is not None and not ev.query() for ev in event):
+                    still_releasing.append(slot)
+                    continue
+            elif event is not None and not event.query():
+                still_releasing.append(slot)
                 continue
             slot.tensors.clear()
             slot.release_after = None
             slot.generation += 1
             slot.state = SlotState.FREE
+        self._releasing = still_releasing
