@@ -187,6 +187,7 @@ class OptimizedAction(nn.Module):
         self.register_buffer("inv_freq", inverse_frequencies(c.head_dim, c.rope_theta), persistent=False)
         self.ops = active_ops()
         self._steps: dict[int, list[float]] = {}
+        self._embeds: dict[tuple, tuple[torch.Tensor, ...]] = {}
 
     def step_sizes(self, steps: int, device) -> list[float]:
         """``t[k + 1] − t[k]`` of the FP32 flow times ``linspace(0, 1, steps + 1) · 0.999`` on ``device``."""
@@ -194,6 +195,54 @@ class OptimizedAction(nn.Module):
             times = torch.linspace(0.0, 1.0, steps + 1, device=device, dtype=torch.float32) * FLOW_TIME_SCALE
             self._steps[steps] = (times[1:] - times[:-1]).tolist()
         return self._steps[steps]
+
+    @torch.no_grad()
+    def _folded_embed(self, steps: int, device):
+        """Fold bias-free FP32 ``ActionHead`` ``w1`` + ``w2`` into ``(W12_x, W12_dof, T_sched, T_one)``.
+
+        Cross-platform (CUDA & Ascend): with no nonlinearity between ``w1`` and ``w2``, ``W12 = W2a @ W1`` and
+        ``T_step = time_embedding(t_step) @ W2b.T`` are precomputed once in FP64 on CPU and cached in FP32 on
+        ``device`` (auto-invalidated on weight replacement or in-place mutation; stream-local non-caching FP32
+        fallback if first encountered inside cold CUDA/NPU graph capture).
+        """
+        ah, d_act = self.action_head, self.config.action_dim
+        w1_p, w2_p = ah.w1.weight, ah.w2.weight
+        v1 = 0 if w1_p.is_inference() else w1_p._version
+        v2 = 0 if w2_p.is_inference() else w2_p._version
+        key = (steps, device, id(w1_p), id(w2_p), v1, v2)
+        cached = self._embeds.get(key)
+        if cached is not None:
+            return cached
+        capturing = (
+            (device.type == "cuda" and torch.cuda.is_current_stream_capturing())
+            or (device.type == "npu" and hasattr(torch, "npu") and torch.npu.is_current_stream_capturing())
+        )
+        if capturing:
+            w12 = w2_p[:, :ah.hidden] @ w1_p
+            times = torch.linspace(0.0, 1.0, steps + 1, device=device, dtype=torch.float32) * FLOW_TIME_SCALE
+            t_all = torch.cat((times[:-1], torch.ones(1, device=device, dtype=torch.float32)))
+            t_proj = ah.time_embedding(t_all) @ w2_p[:, ah.hidden:].t()
+            return (
+                w12[:, :d_act].contiguous(),
+                w12[:, d_act:].contiguous(),
+                t_proj[:-1, None, None].contiguous(),
+                t_proj[-1:, None, None].contiguous(),
+            )
+        for stale in [k for k in self._embeds if k[:2] == (steps, device)]:
+            del self._embeds[stale]
+        w1 = w1_p.to(device="cpu", dtype=torch.float64)
+        w2 = w2_p.to(device="cpu", dtype=torch.float64)
+        w12 = w2[:, :ah.hidden] @ w1
+        times = torch.linspace(0.0, 1.0, steps + 1, dtype=torch.float32) * FLOW_TIME_SCALE
+        t_all = torch.cat((times[:-1], torch.ones(1, dtype=torch.float32)))
+        t_proj = ah.time_embedding(t_all).to(torch.float64) @ w2[:, ah.hidden:].t()
+        self._embeds[key] = cached = (
+            w12[:, :d_act].to(device=device, dtype=torch.float32).contiguous(),
+            w12[:, d_act:].to(device=device, dtype=torch.float32).contiguous(),
+            t_proj[:-1, None, None].to(device=device, dtype=torch.float32).contiguous(),
+            t_proj[-1:, None, None].to(device=device, dtype=torch.float32).contiguous(),
+        )
+        return cached
 
     def forward(self, x_in, prompt_kv, out):
         """Euler flow over the action tokens (inputs and semantics as ``WallOSS05.denoise``, one request).
@@ -209,7 +258,6 @@ class OptimizedAction(nn.Module):
         p = prompt_kv.shape[-2]
         steps = int(x_in["num_steps"])
         dts = self.step_sizes(steps, device)
-        times = torch.linspace(0.0, 1.0, steps + 1, device=device, dtype=torch.float32) * FLOW_TIME_SCALE
         rows = torch.arange(horizon, device=device)
         rtc = "rtc_actions" in x_in
         delay = x_in["inference_delay"].reshape(1) if rtc else torch.zeros(1, dtype=torch.int64, device=device)
@@ -245,12 +293,15 @@ class OptimizedAction(nn.Module):
             dof_mask, padding = dof, x_in["padding_action"].to(torch.float32) - x
         pinned_rows = delay.to(torch.int32) if rtc else None
         last = len(self.layers) - 1
+        ah = self.action_head
+        w12_x, w12_dof, t_sched, t_one = self._folded_embed(steps, device)
+        t_bias = torch.where(pinned[None, ..., None], t_one, t_sched) if rtc else t_sched
+        step_biases = t_bias + ops.linear(dof, w12_dof)[None]
         prefetch_weights, qkv_rope_kvcache = ops.prefetch_weights, ops.qkv_rope_kvcache
         gemm_epilogue, gemm_glu_epilogue = ops.gemm_epilogue, ops.gemm_glu_epilogue
         add_rms_norm = ops.add_rms_norm
         for step in range(steps):
-            tau = torch.where(pinned, torch.ones_like(times[step]), times[step])
-            h = self.action_head.embed(x, tau, dof).to(DTYPE)
+            h = ah.w3(ah._silu(ops.linear(x, w12_x).add_(step_biases[step]))).to(DTYPE)
             normed = ops.rms_norm(h, self.layers[0].input_norm, eps)
             for i, layer in enumerate(self.layers):
                 # this layer's later weights and the next layer's QKV, read while the QKV and attention run
