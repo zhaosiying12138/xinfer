@@ -43,8 +43,8 @@ logger = logging.getLogger(__name__)
 FUSED_OPS = frozenset({"gemm_epilogue", "gemm_split", "gemm_glu_epilogue", "qkv_rope_epilogue", "qkv_rope_split",
                        "qkv_rope_kvcache", "prefix_kvcache_attention", "add_rms_norm", "gemm_add_rms_norm",
                        "mlp_add_rms_norm",
-                       "flow_velocity_euler", "mxfp8_gemm_epilogue", "mxfp8_gemm_glu_quantize",
-                       "mxfp8_qkv_rope_epilogue"})
+                       "flow_velocity_euler", "mxfp8_add_rms_norm_quantize", "mxfp8_gemm_epilogue",
+                       "mxfp8_gemm_glu_quantize", "mxfp8_qkv_rope_epilogue"})
 
 for _spec in (
     OpSpec("image_resize", "image_resize(view[3,H,W], sizes, resize) -> uint8[h,w,3]", image.image_resize),
@@ -173,6 +173,9 @@ _cuda_kernel_specs = (
     OpSpec("mxfp8_zero_centered_rms_norm_quantize",
            "mxfp8_zero_centered_rms_norm_quantize(x[..., K], w, eps) -> (q[M, K], scales)  # the BF16 norm, quantized",
            mxfp8.zero_centered_rms_norm_quantize),
+    OpSpec("mxfp8_add_rms_norm_quantize",
+           "mxfp8_add_rms_norm_quantize(x, residual, w, eps) -> (residual + x, (q, scales))"
+           "  # norm of the FP32 sum", mxfp8.add_rms_norm_quantize),
     OpSpec("mxfp8_add_zero_centered_rms_norm_quantize",
            "mxfp8_add_zero_centered_rms_norm_quantize(x, residual, w, eps) -> (residual + x, (q, scales))"
            "  # norm of the FP32 sum", mxfp8.add_zero_centered_rms_norm_quantize),
