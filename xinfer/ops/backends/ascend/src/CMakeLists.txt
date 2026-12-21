@@ -57,8 +57,9 @@ foreach(_lib IN LISTS _cann_libs)
   find_library(XINFER_${_lib} NAMES ${_lib} REQUIRED PATHS "${_cann_lib_dir}" NO_DEFAULT_PATH)
   list(APPEND _cann_link "${XINFER_${_lib}}")
 endforeach()
-# Newer BiSheng host stubs call the profiling helpers from the Ascend C runtime.
-find_library(XINFER_ascendc_runtime NAMES ascendc_runtime PATHS "${_cann_lib_dir}" NO_DEFAULT_PATH)
+# Newer BiSheng host stubs call the profiling helpers from the matching Ascend C runtime.
+find_library(XINFER_ascendc_runtime NAMES ascendc_runtime
+             PATHS "${XINFER_BISHENG_HOME}/lib64" "${_cann_lib_dir}" NO_DEFAULT_PATH)
 if(XINFER_ascendc_runtime)
   list(APPEND _cann_link "${XINFER_ascendc_runtime}")
 endif()

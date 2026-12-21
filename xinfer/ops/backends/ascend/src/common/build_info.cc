@@ -2,7 +2,15 @@
 
 #include <tvm/ffi/function.h>
 
+#include <cstdint>
 #include <string>
+
+// CANN 9.1 BiSheng stubs reference AscendProfUnRegister -> MsprofUnRegisterCallback at teardown,
+// which CANN 9.2 libprofapi.so removed. Provide a weak fallback so runtime-9.2 processes exit cleanly.
+extern "C" __attribute__((weak)) int32_t MsprofUnRegisterCallback(uint32_t module_id) {
+  (void)module_id;
+  return 0;
+}
 
 namespace xinfer::build_info {
 
