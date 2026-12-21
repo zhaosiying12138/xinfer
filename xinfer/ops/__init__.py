@@ -10,7 +10,7 @@ the ``xinfer.ops`` entry point group.
 import logging
 
 from xinfer.ops import reference
-from xinfer.ops.reference import attn, flow, gemm, mxfp8, norm, nvfp4, rope
+from xinfer.ops.reference import attn, flow, gemm, image, mxfp8, norm, nvfp4, rope
 from xinfer.ops.registry import (
     REFERENCE_BACKEND,
     STRICT_ENV,
@@ -47,6 +47,9 @@ FUSED_OPS = frozenset({"gemm_epilogue", "gemm_split", "gemm_glu_epilogue", "qkv_
                        "mxfp8_qkv_rope_epilogue"})
 
 for _spec in (
+    OpSpec("image_resize", "image_resize(view[3,H,W], sizes, resize) -> uint8[h,w,3]", image.image_resize),
+    OpSpec("image_quantize", "image_quantize(view[3,H,W]) -> uint8[3,H,W]  # FP32 scratch may be consumed",
+           image.image_quantize),
     OpSpec("linear", "linear(x, weight, bias=None) -> Tensor", reference.linear),
     OpSpec("rms_norm", "rms_norm(x, weight, eps) -> Tensor", reference.rms_norm),
     OpSpec("prefetch_weights", "prefetch_weights(weights) -> None  # hint: tensors read soon, no effect on results",

@@ -49,7 +49,7 @@ def graph_api_for(device):
     )
 
 
-def jpeg_decoder_for(device):
+def jpeg_decoder_for(device, *, image_quantize=None):
     """Create the selected platform's JPEG decoder, loading no other platform's codec.
 
     The decoder has a canonical, indexed ``device``, is called with a list of CPU uint8 JPEG tensors,
@@ -71,4 +71,4 @@ def jpeg_decoder_for(device):
         return CudaJpegDecoder(device)
     from xinfer.platforms.npu import NpuJpegDecoder
 
-    return NpuJpegDecoder(device)
+    return NpuJpegDecoder(device) if image_quantize is None else NpuJpegDecoder(device, quantize=image_quantize)

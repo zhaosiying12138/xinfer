@@ -274,7 +274,19 @@ def main(argv=None) -> None:
     if args.dry_run:
         print(resolved.report(), flush=True)
         return
-    engine = Engine(model, platform, resolved.engine_config())
+    import inspect
+
+    engine_kwargs = {}
+    try:
+        params = inspect.signature(Engine).parameters
+    except (TypeError, ValueError):
+        params = {}
+    accepts_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    for name in ("image_resize", "image_quantize"):
+        value = getattr(table, name, None)
+        if value is not None and (accepts_kw or name in params):
+            engine_kwargs[name] = value
+    engine = Engine(model, platform, resolved.engine_config(), **engine_kwargs)
     warmup = []
     if args.warmup:
         prepare, _, _ = model_cls.build_processors(args.checkpoint, **model_options)

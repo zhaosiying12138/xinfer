@@ -96,6 +96,44 @@ def rawsq_r128(cols=128, rows_per_tile=32, cores=CORES):
     return main
 
 
+def quant_u8(span=1024, cores=CORES):
+    """out_u8 = uint8(clamp(floor(x + 0.5), 0, 255)); the resize quantize tail.
+
+    Replaces the in-place add_/floor_/clamp_/to(uint8) chain (four aclnn
+    launches, four passes) with one pass; clamp-before-floor equals
+    floor-before-clamp for integer bounds, and every value entering the final
+    conversion is an exact integer in [0, 255] (bitwise on finite inputs).
+    """
+    @T.prim_func
+    def main(oh: T.handle, xh: T.handle, tiles: T.int64):
+        out = T.match_buffer(oh, (tiles * span,), "uint8")
+        x = T.match_buffer(xh, (tiles * span,), "float32")
+        with T.Kernel(cores) as core:
+            x_ub = T.alloc_shared((span,), "float32")
+            o_ub = T.alloc_shared((span,), "uint8")
+            T.annotate_buffer_versions({x_ub: 2, o_ub: 2})
+            for step in T.Pipelined(T.ceildiv(tiles, cores), num_stages=2):
+                tile = step * cores + core
+                if tile < tiles:
+                    base = T.cast(tile * span, "int32")
+                    T.copy(x[base : base + span], x_ub)
+                    with T.SimdVF():
+                        m = T.simd.pset(32)
+                        for i in range(span // LANES):
+                            y = T.simd.vadds(
+                                T.simd.vld(x_ub[i * LANES]), 0.5, m)
+                            yc = T.simd.vmins(T.simd.vmaxs(y, 0.0, m), 255.0, m)
+                            fi = T.simd.vcvt(yc, "int32", round="ROUND_F")
+                            T.simd.vsts(
+                                o_ub[i * LANES],
+                                T.simd.vcvt(fi, "uint8", round="ROUND_Z"),
+                                dist="PK4_B32")
+                    T.copy(o_ub, out[base : base + span])
+
+    return main
+
+
 def build_programs():
     yield "qksq_c6144", qksq_c6144()
     yield "rawsq_r128", rawsq_r128()
+    yield "quant_u8", quant_u8()

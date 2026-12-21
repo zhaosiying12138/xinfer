@@ -25,6 +25,17 @@ void qksq_c6144(TensorView sq, TensorView x, int64_t rows) {
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(qksq_c6144, xinfer::aot::elem_glue::qksq_c6144);
 
 extern "C" {
+int32_t xinfer_aot_quant_u8_call(void*, void*, int64_t, void* stream);
+const char* xinfer_aot_quant_u8_get_last_error();
+}
+
+void quant_u8(TensorView out, TensorView x, int64_t tiles) {
+  xinfer::aot::glue::Launch("quant_u8", xinfer_aot_quant_u8_call,
+                            xinfer_aot_quant_u8_get_last_error, out, x, tiles);
+}
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(quant_u8, xinfer::aot::elem_glue::quant_u8);
+
+extern "C" {
 int32_t xinfer_aot_rawsq_r128_call(void*, void*, int64_t, void* stream);
 const char* xinfer_aot_rawsq_r128_get_last_error();
 }

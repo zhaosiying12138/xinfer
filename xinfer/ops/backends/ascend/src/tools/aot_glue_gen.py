@@ -69,7 +69,7 @@ _DIRECTORIES = {
         "bias_add_cast_simd_rows8_c1280", "bias_add_cast_simd_rows4_c2048"),
     "gdn": ("gdrprep_bf16", "gdrapply_bf16", "gdrtailmix_bf16", "dconv4_c6144"),
     "denoise": ("denoise_input_embed", "denoise_fp32head_cube", "denoise_fp32head_prep"),
-    "elem": ("qksq_c6144", "rawsq_r128"),
+    "elem": ("qksq_c6144", "rawsq_r128", "quant_u8"),
 }
 
 _HEADER = """\

@@ -32,7 +32,7 @@ import torch
 
 from xinfer.ops.backends.ascend import _native
 
-FAMILIES = ("qksq", "rawsq", "finplain")
+FAMILIES = ("qksq", "rawsq", "finplain", "quant")
 _ENABLED = None
 _LIB = None
 _BROKEN = set()
@@ -162,3 +162,18 @@ def finplain(x, weight_t):
     """Single bf16 Matmul for the plain-finish envelope (hook D route)."""
     _routed("finplain")
     return torch.matmul(x, weight_t)
+
+
+def quant_u8(x):
+    """out_u8 = uint8(clamp(floor(x+0.5), 0, 255)) in one pass (bitwise tail)."""
+    n = x.numel()
+    if not (
+        x.dtype == torch.float32 and x.is_contiguous() and n % 1024 == 0
+        and n < 2**31 and x.device.type == "npu"
+    ):
+        return None
+    out = torch.empty(n, dtype=torch.uint8, device=x.device)
+    if not _launch("quant_u8", (out, x.view(-1)), (n // 1024,)):
+        return None
+    _routed("quant")
+    return out.view(x.shape)

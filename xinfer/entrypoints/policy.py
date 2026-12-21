@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from contextlib import suppress
+import inspect
 from typing import Any
 
 from xinfer import ops
@@ -111,8 +112,18 @@ class Policy:
                 explicit=ExplicitSettings(cudagraphs=None if cudagraphs is None else bool(cudagraphs),
                                           stream_priorities=stream_priorities or {}))
             graph_policy = cudagraphs if isinstance(cudagraphs, CUDAGraphConfig) else None
-            self.engine = _engine_factory.create_engine(self.platform, self.model,
-                                                        self.resolved.engine_config(graph_policy))
+            engine_kwargs = {}
+            try:
+                params = inspect.signature(_engine_factory.create_engine).parameters
+            except (TypeError, ValueError):
+                params = {}
+            accepts_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+            for name in ("image_resize", "image_quantize"):
+                value = getattr(self.op_table, name, None)
+                if value is not None and (accepts_kw or name in params):
+                    engine_kwargs[name] = value
+            self.engine = _engine_factory.create_engine(
+                self.platform, self.model, self.resolved.engine_config(graph_policy), **engine_kwargs)
         except BaseException:
             with suppress(BaseException):
                 self._close_processor()

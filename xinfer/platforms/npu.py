@@ -22,6 +22,7 @@ import torch
 import torch.nn.functional as F
 
 from xinfer.platforms.devices import device_module_for
+from xinfer.platforms.images import quantize_image
 from xinfer.platforms.interface import Platform, PlatformCapabilities
 
 _MEDIA_APIS = (
@@ -145,7 +146,8 @@ _CHROMA = {
 }
 
 
-def _rgb(luma: torch.Tensor, chroma: torch.Tensor | None, pixel_format: int) -> torch.Tensor:
+def _rgb(luma: torch.Tensor, chroma: torch.Tensor | None, pixel_format: int, *,
+         quantize=quantize_image) -> torch.Tensor:
     """Unpack a cropped Y plane and interleaved chroma plane as CHW uint8 RGB."""
     if chroma is None:
         return luma.expand(3, -1, -1).contiguous()
@@ -160,18 +162,19 @@ def _rgb(luma: torch.Tensor, chroma: torch.Tensor | None, pixel_format: int) -> 
     u, v = uv[1 if vu_order else 0] - 128, uv[0 if vu_order else 1] - 128
     y = luma.float()
     rgb = torch.stack((y + 1.402 * v, y - 0.344136 * u - 0.714136 * v, y + 1.772 * u))
-    return rgb.add_(0.5).floor_().clamp_(0, 255).to(torch.uint8)
+    return quantize(rgb)
 
 
 class NpuJpegDecoder:
     """Decode JPEGs with a lazy DVPP lease shared by decoders on the same device."""
 
-    def __init__(self, device: torch.device):
+    def __init__(self, device: torch.device, *, quantize=quantize_image):
         self.acl = load_npu_media()
         if self.acl is None:
             raise RuntimeError('DeviceImage inputs (image_preprocess_device "gpu") need CANN Python '
                                'ACL with DVPP V2 JPEGD on NPU')
         self.device = device
+        self.quantize = quantize
         self._leased = False
         self._closed = False
 
@@ -279,7 +282,7 @@ class NpuJpegDecoder:
         _call(self.acl.rt.memcpy, data.data_ptr(), out_size, output, out_size, _DEVICE_TO_DEVICE)
         luma = data[:luma_size].view(height_stride, width_stride)[:height, :width]
         if fmt == 0:  # YUV400
-            return _rgb(luma, None, fmt)
+            return _rgb(luma, None, fmt, quantize=self.quantize)
         if fmt not in _CHROMA:
             raise RuntimeError(f"unsupported CANN JPEGD pixel format {fmt}")
         step_h, step_w, _ = _CHROMA[fmt]
@@ -291,4 +294,4 @@ class NpuJpegDecoder:
         end = start + chroma_height * chroma_stride
         if start < luma_size or chroma_width > chroma_stride or end > out_size:
             raise RuntimeError("unexpected CANN JPEGD chroma buffer layout")
-        return _rgb(luma, data[start:end].view(chroma_height, chroma_stride), fmt)
+        return _rgb(luma, data[start:end].view(chroma_height, chroma_stride), fmt, quantize=self.quantize)

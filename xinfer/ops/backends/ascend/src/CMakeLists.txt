@@ -123,7 +123,7 @@ xinfer_aot_module(fia_fuse attn.fia_fuse
 xinfer_aot_module(gdnv gdn.gdnv_kernels gdrprep_bf16)
 xinfer_aot_module(gdn_layout gdn.gdn_layout_kernels gdrapply_bf16 gdrtailmix_bf16)
 xinfer_aot_module(conv_gemm gdn.conv_gemm dconv4_c6144)
-xinfer_aot_module(square_cast elem.square_cast_kernels qksq_c6144 rawsq_r128)
+xinfer_aot_module(square_cast elem.square_cast_kernels qksq_c6144 rawsq_r128 quant_u8)
 
 set(XINFER_TORCH_ROOT "" CACHE PATH "The venv site-packages root carrying torch/ and torch_npu/ for the static bridges")
 if(NOT XINFER_TORCH_ROOT)

@@ -27,6 +27,7 @@ limits differ.
 from __future__ import annotations
 
 import contextlib
+import inspect
 import itertools
 import logging
 import queue
@@ -167,7 +168,7 @@ class Engine:
     """
 
     def __init__(self, model: VLAModel, platform: Platform, config: EngineConfig | None = None,
-                 *, start: bool = True):
+                 *, start: bool = True, image_resize=None, image_quantize=None):
         """Validate the model's handoffs, derive the batch sizes, create the lanes and start the threads.
 
         Each stage's allowed batch sizes are its ``Capabilities.batch_sizes`` plus 1, up to its ``max_batch``.
@@ -191,6 +192,8 @@ class Engine:
         self.platform = platform
         self.config = config = config or EngineConfig()
         self._device_module = device_module_for(platform.device)
+        self._image_resize = image_resize
+        self._image_quantize = image_quantize
         self.stages = model.stage_graph
         self.order = [stage.name for stage in self.stages]
         self.final_stages = [stage for stage in self.order if not self.stages.consumers(stage)]
@@ -578,6 +581,21 @@ class Engine:
             if not self.stages[stage].depends_on:
                 self._queues[stage].append(request)
 
+    def _make_decoder(self):
+        kwargs = {}
+        try:
+            params = inspect.signature(DeviceImageDecoder).parameters
+        except (TypeError, ValueError):
+            params = {}
+        accepts_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        for name, value in (
+            ("image_resize", self._image_resize),
+            ("image_quantize", self._image_quantize),
+        ):
+            if value is not None and (accepts_kw or name in params):
+                kwargs[name] = value
+        return DeviceImageDecoder(self.platform.device, **kwargs)
+
     def _device_images_loop(self) -> None:
         """Device-image thread body: turn each handed-over request's ``DeviceImage`` values into views, in admission
         order.
@@ -605,7 +623,7 @@ class Engine:
             inputs = error = event = None
             try:
                 if self._decoder is None:
-                    self._decoder = DeviceImageDecoder(self.platform.device)
+                    self._decoder = self._make_decoder()
                 context = self._device_module.stream(stream) if stream is not None else contextlib.nullcontext()
                 with context, torch.inference_mode():
                     if stream is not None and request.inputs_ready is not None:
