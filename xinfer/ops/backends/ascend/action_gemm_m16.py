@@ -1,7 +1,8 @@
-"""Optional small-M action projections in the in-tree native library.
+"""Small-M action projections in the in-tree native library.
 
-``XINFER_ASCEND_ACTION_GEMM_M16`` is off by default. Select ``oproj``, ``gateup``,
-``down`` or ``qkv`` with a comma list, or enable all with ``1/all/on``.
+``XINFER_ASCEND_ACTION_GEMM_M16`` defaults to ``oproj,gateup,down``. Select
+``oproj``, ``gateup``, ``down`` or ``qkv`` with a comma list, enable all with
+``1/all/on``, or disable with ``off/0``.
 Launches resolve the current stream per call. Packed weights must be
 prepared before graph capture.
 """
@@ -22,7 +23,7 @@ _FAMILIES = ("oproj", "gateup", "down", "qkv")
 
 def _parse():
     global _ENABLED
-    raw = os.environ.get("XINFER_ASCEND_ACTION_GEMM_M16", "off").strip().lower()
+    raw = os.environ.get("XINFER_ASCEND_ACTION_GEMM_M16", "oproj,gateup,down").strip().lower()
     if raw in ("off", "", "0"):
         _ENABLED = frozenset()
     elif raw in ("1", "all", "on"):

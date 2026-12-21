@@ -43,7 +43,7 @@ def _action(projection):
     # the XINFER_ prefix like its siblings): bf16-round is the single-RNE form
     # the 20.62 stack ran; bf16-split2 (the default) splits the normalized
     # activation into high/low BF16 halves for a compensated accumulator.
-    precision = os.environ.get("XINFER_ASCEND_ACTION_PRECISION", "bf16-split2")
+    precision = os.environ.get("XINFER_ASCEND_ACTION_PRECISION", "bf16-round")
     return factory(projection.accumulator, precision=precision)
 
 
@@ -257,7 +257,7 @@ def _ft_qkv_factor_pair(q_weight, k_weight):
 
 
 def _gqa_bhsd():
-    return "bhsd" in os.environ.get("XINFER_GQA_GLUE", "")
+    return "bhsd" in os.environ.get("XINFER_GQA_GLUE", "bhsd")
 
 
 @register("qkv_norm_split", backend="ascend", priority=PRIORITY, platforms=PLATFORMS,

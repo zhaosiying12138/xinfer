@@ -1,7 +1,7 @@
-"""Optional bias finishes from the in-tree native library.
+"""Row-tiled bias finishes from the in-tree native library.
 
-``XINFER_ASCEND_TILED_BIAS_EPILOGUE=1`` enables per-width row-tiled entries; it is off by
-default. They widen BF16 bias, add in FP32 and store with ROUND_R conversion.
+Enabled by default (set ``XINFER_ASCEND_TILED_BIAS_EPILOGUE=0`` to disable).
+They widen BF16 bias, add in FP32 and store with ROUND_R conversion.
 Launches use the current stream. Unsupported widths or row counts are
 handled by the caller's existing tail.
 """
@@ -20,7 +20,9 @@ _LOCK = Lock()
 
 
 def enabled():
-    return os.environ.get("XINFER_ASCEND_TILED_BIAS_EPILOGUE", "0") == "1"
+    return os.environ.get("XINFER_ASCEND_TILED_BIAS_EPILOGUE", "1").strip().lower() not in (
+        "", "0", "off", "false", "no"
+    )
 
 
 def _registry():

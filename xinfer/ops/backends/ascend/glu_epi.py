@@ -20,7 +20,7 @@ _ENTRY = None
 
 
 def _parse():
-    raw = os.environ.get("XINFER_GLUEPI", "off").strip().lower()
+    raw = os.environ.get("XINFER_GLUEPI", "prefillglu").strip().lower()
     if raw in ("off", "", "0"):
         return frozenset()
     if raw in ("1", "all", "on"):

@@ -50,7 +50,7 @@ atexit.register(_stats_dump)
 
 def _parse() -> None:
     global _ENABLED
-    raw = os.environ.get("XINFER_FINISHBF16", "off").strip().lower()
+    raw = os.environ.get("XINFER_FINISHBF16", "gateup,zba").strip().lower()
     if raw in ("", "off", "0", "false", "no"):
         _ENABLED = frozenset()
     elif raw in ("1", "all", "on"):

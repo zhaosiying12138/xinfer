@@ -1,6 +1,6 @@
 """Depthwise convolution through the in-tree dconv4_c6144 launcher.
 
-``XINFER_CONVGEMM=1`` enables this optional route in ``CannGatedDeltaNet``.
+Enabled by default in ``CannGatedDeltaNet`` (set ``XINFER_CONVGEMM=0`` to disable).
 The packed-launch ABI carries pointers, int64 scalars and the current stream.
 Calls outside the supported envelope use the existing convolution path.
 """
@@ -26,7 +26,7 @@ _STATS = {"routed": 0, "fell_back": 0, "errors": []}
 
 
 def enabled() -> bool:
-    return os.environ.get("XINFER_CONVGEMM", "0") == "1"
+    return os.environ.get("XINFER_CONVGEMM", "1").strip().lower() not in ("", "0", "off", "false", "no")
 
 
 def stats() -> dict:

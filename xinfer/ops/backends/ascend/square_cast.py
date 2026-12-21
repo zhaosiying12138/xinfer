@@ -42,7 +42,7 @@ _STATS = {f: [0, 0] for f in FAMILIES}
 def enabled(family: str) -> bool:
     global _ENABLED
     if _ENABLED is None:
-        raw = os.environ.get("XINFER_ASCEND_SQUARE_CAST", "off").strip().lower()
+        raw = os.environ.get("XINFER_ASCEND_SQUARE_CAST", "qksq,rawsq,finplain,quant").strip().lower()
         if raw in ("", "off", "0", "false", "no"):
             _ENABLED = frozenset()
         elif raw in ("1", "all", "on"):

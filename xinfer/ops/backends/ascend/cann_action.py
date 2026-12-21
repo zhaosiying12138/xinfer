@@ -548,7 +548,6 @@ class CannAction:
             finish = _qkv_2b_cache_finish_pair()
             if (
                 finish is not None
-                and os.environ.get("XINFER_ASCEND_ACTION_QKV_NORM_ROPE_CACHE", "0") == "1"
                 and (m, n, x.shape[1], num_heads, num_kv_heads, head_dim)
                 == (16, 5120, 1024, 8, 2, 256)
                 and float(eps) == 1e-6

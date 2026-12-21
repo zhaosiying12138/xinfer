@@ -238,13 +238,13 @@ class CannGatedDeltaNet:
         # an envelope miss or launcher failure falls back to the released
         # chain bit for bit -- the SiLU and everything after are untouched).
         x_t = None
-        if os.environ.get("XINFER_CONVGEMM", "0") == "1":
-            try:
-                from xinfer.ops.backends.ascend.conv_gemm import conv_mixed_tokenmajor
+        try:
+            from xinfer.ops.backends.ascend import conv_gemm
 
-                x_t = conv_mixed_tokenmajor(qkv, conv_weight)
-            except (ImportError, OSError):
-                x_t = None
+            if conv_gemm.enabled():
+                x_t = conv_gemm.conv_mixed_tokenmajor(qkv, conv_weight)
+        except (ImportError, OSError):
+            x_t = None
         # gdn_layout gdrapply blade (XINFER_ASCEND_GDN_LAYOUT=gdrapply, default off): with the
         # token-major rows already in hand (dconv4 direct write or the full-width
         # copy below), ONE kernel writes the TND q/k packs (x * rstd, the chain's

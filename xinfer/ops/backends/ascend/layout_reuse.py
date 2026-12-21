@@ -19,7 +19,8 @@ def _selected(value):
     return families
 
 
-_ENABLED = _selected(os.environ.get("XINFER_ASCEND_LAYOUT_REUSE", "off"))
+_DEFAULT_FAMILIES = "contiguous_qkv,cache_fp32_bias,fuse_bias_cast,reuse_query_buffer"
+_ENABLED = _selected(os.environ.get("XINFER_ASCEND_LAYOUT_REUSE", _DEFAULT_FAMILIES))
 
 
 def enabled(family):

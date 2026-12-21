@@ -35,7 +35,7 @@ _STATS = {"gdrapply": [0, 0], "gdrtailmix": [0, 0]}
 def enabled(family: str) -> bool:
     global _ENABLED
     if _ENABLED is None:
-        raw = os.environ.get("XINFER_ASCEND_GDN_LAYOUT", "off").strip().lower()
+        raw = os.environ.get("XINFER_ASCEND_GDN_LAYOUT", "gdrapply,gdrtailmix").strip().lower()
         if raw in ("", "off", "0", "false", "no"):
             _ENABLED = frozenset()
         elif raw in ("1", "all", "on"):

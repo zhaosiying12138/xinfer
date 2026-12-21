@@ -55,7 +55,7 @@ def enabled(family: str) -> bool:
 def from_layer() -> int:
     """Deterministic site gate: rmsfull arms only at layer indices >= this."""
     try:
-        return max(0, int(os.environ.get("XINFER_ASCEND_FUSED_NORM_REDUCTION_FROM_LAYER", "8")))
+        return max(0, int(os.environ.get("XINFER_ASCEND_FUSED_NORM_REDUCTION_FROM_LAYER", "0")))
     except ValueError:
         return 0
 

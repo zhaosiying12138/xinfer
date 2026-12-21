@@ -19,7 +19,7 @@ _full = _rope().full if callable(_rope) else None
 def _gqa_bhsd():
     import os
 
-    return "bhsd" in os.environ.get("XINFER_GQA_GLUE", "")
+    return "bhsd" in os.environ.get("XINFER_GQA_GLUE", "bhsd")
 
 
 @register("rope_full", backend="ascend", priority=PRIORITY, requires=xc if callable(_full) else None,

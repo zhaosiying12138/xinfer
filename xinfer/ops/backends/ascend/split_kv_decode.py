@@ -31,13 +31,13 @@ def _row_enabled():
     contiguous [1, M, H*D] buffer (zero-copy view) instead of BNSD. The
     arithmetic of the kernel is unchanged -- only the GM store address.
     """
-    return os.environ.get(_ROW_ENV, "off").strip().lower() not in ("off", "", "0")
+    return os.environ.get(_ROW_ENV, "on").strip().lower() not in ("off", "", "0", "false", "no")
 
 
 def _parse():
     global _ENABLED, _SCAN_VARIANT
-    raw = os.environ.get("XINFER_ASCEND_SPLIT_KV_DECODE", "off").strip().lower()
-    _ENABLED = raw not in ("off", "", "0")
+    raw = os.environ.get("XINFER_ASCEND_SPLIT_KV_DECODE", "on").strip().lower()
+    _ENABLED = raw not in ("off", "", "0", "false", "no")
     _SCAN_VARIANT = os.environ.get("XINFER_ASCEND_SPLIT_KV_DECODE_SCAN", "tile_per_block").strip().lower()
     if _SCAN_VARIANT not in ("loop_tiles", "tile_per_block"):
         raise RuntimeError("XINFER_ASCEND_SPLIT_KV_DECODE_SCAN must be loop_tiles or tile_per_block")

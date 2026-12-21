@@ -36,19 +36,31 @@ PREFQKV_CFG = (256, 256, 2)
 SILU_MUL_TILE = (64, 384)
 
 _FLAG_NAMES = ("GLU", "VITQKV", "DOWN", "PREFQKV", "TORCH_GLU", "TORCH_DOWN")
-G2112_FLAGS = {name: os.environ.get(f"XINFER_G2112_{name}", "") not in ("", "0", "off")
-               for name in _FLAG_NAMES}
+_DEFAULT_ON_FLAGS = frozenset({"PREFQKV", "TORCH_GLU", "TORCH_DOWN"})
+G2112_FLAGS = {
+    name: os.environ.get(f"XINFER_G2112_{name}", "1" if name in _DEFAULT_ON_FLAGS else "0").strip().lower()
+    not in ("", "0", "off", "false", "no")
+    for name in _FLAG_NAMES
+}
+SIMD_SILU_MUL = os.environ.get("XINFER_ASCEND_SIMD_SILU_MUL", "1").strip().lower() not in (
+    "", "0", "off", "false", "no"
+)
 
 # The torch-stream exchange must be installed BEFORE the delivery library's
 # first NPUGraph capture: a later install is swallowed by the stream provider
 # the FFI capture path registers, and every TileLang launch then misses the
 # capture (dbg-exch6/7, 2026-11-13). Engine startup imports this module well
-# before any device work, so arming it here is early enough; flags-off (base)
-# imports nothing.
-if any(G2112_FLAGS.values()):
-    from tilelang.ascend.torch_exchange import install_torch_npu_stream_exchange as _install_exchange
-
-    _install_exchange()
+# before any device work, so arming it here is early enough; hosts without
+# tilelang disable the JIT flags cleanly.
+if any(G2112_FLAGS.values()) or SIMD_SILU_MUL:
+    try:
+        from tilelang.ascend.torch_exchange import install_torch_npu_stream_exchange as _install_exchange
+    except ImportError:
+        for _jit_name in ("GLU", "VITQKV", "DOWN", "PREFQKV", "TORCH_GLU"):
+            G2112_FLAGS[_jit_name] = False
+        SIMD_SILU_MUL = False
+    else:
+        _install_exchange()
 
 
 def _store_rne_bf16(value):
@@ -137,7 +149,6 @@ def _glu_fused(pad_m, n2, k, bm, bn, stages):
 
 
 
-SIMD_SILU_MUL = os.environ.get("XINFER_ASCEND_SIMD_SILU_MUL", "") not in ("", "0", "off")
 CORES = 64
 LANES = 64
 

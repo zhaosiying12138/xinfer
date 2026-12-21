@@ -29,7 +29,7 @@ _STATS = {"gdrprep": [0, 0]}
 def enabled(family: str) -> bool:
     global _ENABLED
     if _ENABLED is None:
-        raw = os.environ.get("XINFER_GDNV", "off").strip().lower()
+        raw = os.environ.get("XINFER_GDNV", "gdrprep").strip().lower()
         if raw in ("", "off", "0", "false", "no"):
             _ENABLED = frozenset()
         elif raw in ("1", "all", "on"):

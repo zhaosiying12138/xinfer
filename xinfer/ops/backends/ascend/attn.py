@@ -209,7 +209,7 @@ _bridge_gated_causal = getattr(attention, "gated_causal_attention", None) if att
 def _gqa_bhsd():
     import os
 
-    return "bhsd" in os.environ.get("XINFER_GQA_GLUE", "")
+    return "bhsd" in os.environ.get("XINFER_GQA_GLUE", "bhsd")
 
 
 def _gqa_causal_bnsd(q, k, v, scale):

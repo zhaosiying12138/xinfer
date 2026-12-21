@@ -1,6 +1,6 @@
-"""Optional add-RMSNorm plans with buffered stores and direct FP32 weights.
+"""Add-RMSNorm plans with buffered stores and direct FP32 weights.
 
-``XINFER_ASCEND_BUFFERED_ADD_RMSNORM`` is off by default. ``v1280`` serves [rows,1280] BF16
+``XINFER_ASCEND_BUFFERED_ADD_RMSNORM`` is enabled by default. ``v1280`` serves [rows,1280] BF16
 vision/merger inputs; ``p2048`` serves [1,P,2048] BF16 prefill inputs.
 The arithmetic is unchanged from the corresponding normalization plans.
 The in-tree launchers use the current stream; FP32 weight representations
@@ -29,7 +29,7 @@ _KERNELS = {
 
 def _parse():
     global _ENABLED
-    raw = os.environ.get("XINFER_ASCEND_BUFFERED_ADD_RMSNORM", "off").strip().lower()
+    raw = os.environ.get("XINFER_ASCEND_BUFFERED_ADD_RMSNORM", "on").strip().lower()
     if raw in ("off", "", "0"):
         _ENABLED = frozenset()
     elif raw in ("1", "all", "on"):

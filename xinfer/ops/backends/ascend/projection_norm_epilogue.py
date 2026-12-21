@@ -29,7 +29,7 @@ _ENABLED = None
 
 def _parse() -> None:
     global _ENABLED
-    raw = os.environ.get("XINFER_ASCEND_PROJECTION_NORM_EPILOGUE", "off").strip().lower()
+    raw = os.environ.get("XINFER_ASCEND_PROJECTION_NORM_EPILOGUE", "normprep,zbasplit,vropepack").strip().lower()
     if raw in ("", "off", "0", "false", "no"):
         _ENABLED = frozenset()
     elif raw in ("1", "all", "on"):

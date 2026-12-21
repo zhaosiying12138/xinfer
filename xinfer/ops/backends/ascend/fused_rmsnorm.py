@@ -25,7 +25,7 @@ _FAMILIES = ("m16", "f32in", "h2048w")
 
 def _parse():
     global _ENABLED
-    raw = os.environ.get("XINFER_ASCEND_FUSED_RMSNORM", "off").strip().lower()
+    raw = os.environ.get("XINFER_ASCEND_FUSED_RMSNORM", "m16,f32in,h2048w").strip().lower()
     if raw in ("off", "", "0"):
         _ENABLED = frozenset()
     elif raw in ("1", "all", "on"):

@@ -52,16 +52,15 @@ def _bias_fp32(bias):
     return _native.derived("projection FP32 bias", bias, bias.float)
 
 
-# Opt-in routes for the WALL-OSS-0.5 prefill down projection family.
-_MX8_DOWN_MODE = os.environ.get("XINFER_MX8_DOWN_MODE", "off")
-if _MX8_DOWN_MODE == "off":
-    # splitk outranks prepack when both are exported (the final-consolidate
-    # arm sets both; splitk is the form the 38.82 stack actually ran -- its
-    # down_bmm 3.1ms shows in the msprof ledger).
-    if os.environ.get("XINFER_MX8_DOWN_SPLITK", "0") not in ("", "0", "off"):
+# Validated routes for the WALL-OSS-0.5 prefill down projection family (default splitk=4).
+_MX8_DOWN_MODE = os.environ.get("XINFER_MX8_DOWN_MODE", "").strip().lower()
+if not _MX8_DOWN_MODE:
+    if os.environ.get("XINFER_MX8_DOWN_SPLITK", "4").strip().lower() not in ("", "0", "off", "false", "no"):
         _MX8_DOWN_MODE = "splitk"
-    elif os.environ.get("XINFER_MX8_DOWN_PREPACK", "0") not in ("", "0", "off"):
+    elif os.environ.get("XINFER_MX8_DOWN_PREPACK", "1").strip().lower() not in ("", "0", "off", "false", "no"):
         _MX8_DOWN_MODE = "prepack"
+    else:
+        _MX8_DOWN_MODE = "off"
 _MX8_DOWN_SPLITK = 4
 
 _TILED_BIAS_ROUTES = None
@@ -564,8 +563,7 @@ class CannProjection:
             return action_gemm_m16.o_proj_row(x, weight)
         # The row-tiled SIMD kernel adds bias in FP32 before the BF16 store.
         if (
-            os.environ.get("XINFER_ASCEND_TILED_BIAS_EPILOGUE") == "1"
-            and bias is not None
+            bias is not None
             and activation is None
             and residual is None
             and residual_gate is None
