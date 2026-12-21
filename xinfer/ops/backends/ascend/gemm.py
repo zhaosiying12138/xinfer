@@ -257,8 +257,6 @@ def _ft_qkv_factor_pair(q_weight, k_weight):
 
 
 def _gqa_bhsd():
-    import os
-
     return "bhsd" in os.environ.get("XINFER_GQA_GLUE", "")
 
 
@@ -315,8 +313,7 @@ def qkv_norm_split(packed, q_weight, k_weight, num_heads, num_kv_heads, head_dim
         rk = torch.rsqrt(k32.pow(2).mean(-1, keepdim=True) + float(eps)).reshape(-1)
         qf, kf = _ft_qkv_factor_pair(q_weight, k_weight)
         if (_gqa_bhsd() and _qkv_bhsd is not None and (b * n) % 8 == 0):
-            # GQA-GLUE knife 1: head-major BHSD q/k/v direct
-            # production (bitwise-equal values; layout permutation).
+            # Direct head-major BHSD q/k/v production (bitwise-equal values; layout permutation).
             q, k, v, gate = _qkv_bhsd(packed, rq, rk, qf, kf)
             return q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), gate
         return _qkv_vec(packed, rq, rk, qf, kf)
@@ -347,3 +344,7 @@ def qkv_norm_rope_kvcache(x, weight, q_weight, k_weight, cos, sin, k_cache, v_ca
         extra_cols=weight.shape[0] - (num_heads + 2 * num_kv_heads) * head_dim,
         qk_norm=_qk_norm(q_weight, k_weight, float(eps), zero_centered=True),
         kv_cache=(k_cache, v_cache, int(start)), backend="auto")
+
+
+if callable(getattr(cann_action, "qkv_norm_rope_kvcache_batch", None)):
+    qkv_norm_rope_kvcache.batch = cann_action.qkv_norm_rope_kvcache_batch

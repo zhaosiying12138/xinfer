@@ -167,27 +167,17 @@ class OptimizedAction(nn.Module):
                             h, branch, gate, eps=eps, **mod(step, 2 * i)
                         )
                     keys, vals = cache[full.index(i), 0], cache[full.index(i), 1]
-                    parts = [
-                        ops.qkv_norm_rope_kvcache(
-                            normed[b],
-                            layer.qkv,
-                            layer.q_norm,
-                            layer.k_norm,
-                            cos[b],
-                            sin[b],
-                            keys[b],
-                            vals[b],
-                            p,
-                            heads,
-                            kv_heads,
-                            d,
-                            eps,
+                    batch_qkv = getattr(ops.qkv_norm_rope_kvcache, "batch", None)
+                    batched = (
+                        batch_qkv(
+                            normed, layer.qkv, layer.q_norm, layer.k_norm,
+                            cos, sin, keys, vals, p, heads, kv_heads, d, eps,
                         )
-                        for b in range(batch_size)
-                    ]
-                    if isinstance(parts[0], tuple):
-                        q_attn = torch.cat([part[0] for part in parts], dim=0)
-                        gate_rows = torch.cat([part[1] for part in parts], dim=0)
+                        if batch_qkv is not None
+                        else None
+                    )
+                    if batched is not None:
+                        q_attn, gate_rows = batched
                         o = ops.gated_kvcache_attention(
                             q_attn.transpose(1, 2),
                             keys.transpose(1, 2),
@@ -199,17 +189,49 @@ class OptimizedAction(nn.Module):
                             scale=d ** -0.5,
                         )
                     else:
-                        packed = torch.stack(parts)
-                        o = ops.gated_kvcache_attention(
-                            packed[:, :, : heads * d].view(batch_size, rows, heads, d),
-                            keys.transpose(1, 2),
-                            vals.transpose(1, 2),
-                            prefix_len,
-                            p,
-                            packed[:, :, heads * d :],
-                            flash_mask=flash_mask,
-                            scale=d ** -0.5,
-                        )
+                        parts = [
+                            ops.qkv_norm_rope_kvcache(
+                                normed[b],
+                                layer.qkv,
+                                layer.q_norm,
+                                layer.k_norm,
+                                cos[b],
+                                sin[b],
+                                keys[b],
+                                vals[b],
+                                p,
+                                heads,
+                                kv_heads,
+                                d,
+                                eps,
+                            )
+                            for b in range(batch_size)
+                        ]
+                        if isinstance(parts[0], tuple):
+                            q_attn = torch.cat([part[0] for part in parts], dim=0)
+                            gate_rows = torch.cat([part[1] for part in parts], dim=0)
+                            o = ops.gated_kvcache_attention(
+                                q_attn.transpose(1, 2),
+                                keys.transpose(1, 2),
+                                vals.transpose(1, 2),
+                                prefix_len,
+                                p,
+                                gate_rows,
+                                flash_mask=flash_mask,
+                                scale=d ** -0.5,
+                            )
+                        else:
+                            packed = torch.stack(parts)
+                            o = ops.gated_kvcache_attention(
+                                packed[:, :, : heads * d].view(batch_size, rows, heads, d),
+                                keys.transpose(1, 2),
+                                vals.transpose(1, 2),
+                                prefix_len,
+                                p,
+                                packed[:, :, heads * d :],
+                                flash_mask=flash_mask,
+                                scale=d ** -0.5,
+                            )
                     mixed = ops.gemm_epilogue(o.reshape(batch_size * rows, heads * d), layer.o_t.t()).view(
                         batch_size, rows, -1
                     )
