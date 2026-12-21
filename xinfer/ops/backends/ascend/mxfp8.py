@@ -14,7 +14,7 @@ import threading
 import torch
 import torch.nn.functional as F
 
-from xinfer.ops.backends.ascend import _native
+from xinfer.ops.backends.ascend import _native, fused_norm_reduction
 from xinfer.ops.backends.ascend._support import PLATFORMS, PRIORITY, partial
 from xinfer.ops.backends.ascend.norm import layer_norm_cast as ascend_layer_norm_cast
 from xinfer.ops.layout.mxfp8 import BLOCK, rope_table_cos_sin, scale_elements
@@ -444,7 +444,27 @@ def _layer_norm_quant_supported(x, weight, bias, eps) -> bool:
           requires=_MXFP8_REQUIRES, version=_MXFP8_VERSION)
 @partial(reference.layer_norm_quantize, check=_layer_norm_quant_supported)
 def mxfp8_layer_norm_quantize(x, weight, bias, eps):
-    y = ascend_layer_norm_cast(x, weight, bias, float(eps)).reshape(-1, x.shape[-1])
+    k = x.shape[-1]
+    x2 = x.reshape(-1, k)
+    rows = x2.shape[0]
+    y = None
+    if (
+        k == 1024
+        and rows > 0
+        and x2.is_contiguous()
+        and weight.dtype == torch.bfloat16 and weight.is_contiguous()
+        and bias.dtype == torch.bfloat16 and bias.is_contiguous()
+        and 0 < float(eps) <= torch.finfo(torch.float32).max
+    ):
+        out = torch.empty_like(x2)
+        if fused_norm_reduction._launch(
+            "layernorm_c1024",
+            (out, x2, weight, bias),
+            (fused_norm_reduction._f32_bits(eps), rows),
+        ):
+            y = out
+    if y is None:
+        y = ascend_layer_norm_cast(x, weight, bias, float(eps)).reshape(-1, k)
     return mxfp8_quantize(y)
 
 

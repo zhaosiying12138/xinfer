@@ -37,8 +37,9 @@ VISION_STAGE_OPS = ("gemm_epilogue", "gemm_glu_epilogue", "gemm_add_rms_norm", "
                     "varlen_attention")
 PREFILL_STAGE_OPS = ("gemm_epilogue", "qkv_rope_kvcache", "mlp_add_rms_norm", "rms_norm", "add_rms_norm",
                      "causal_attention")
-VISION_STAGE_OPS_MXFP8 = ("gemm_epilogue", "rms_norm", "varlen_attention", "mxfp8_quantize",
-                          "mxfp8_qkv_rope_epilogue", "mxfp8_gemm_epilogue", "mxfp8_silu_mul_quantize")
+VISION_STAGE_OPS_MXFP8 = ("gemm_epilogue", "add_rms_norm", "varlen_attention", "mxfp8_quantize",
+                          "mxfp8_rmsnorm_quantize", "mxfp8_add_rms_norm_quantize", "mxfp8_qkv_rope_epilogue",
+                          "mxfp8_gemm_epilogue", "mxfp8_silu_mul_quantize")
 PREFILL_STAGE_OPS_MXFP8 = ("causal_attention", "rope_full", "mxfp8_quantize", "mxfp8_rmsnorm_quantize",
                            "mxfp8_add_rms_norm_quantize", "mxfp8_gemm_epilogue", "mxfp8_gemm_glu_quantize")
 QUANT_METHODS = ("mxfp8",)
@@ -127,20 +128,22 @@ class OptimizedVision(_FormatStage):
             return ops.gemm_epilogue(merged, self.merger.fc2_weight, self.merger.fc2_bias)[layout["reverse_index"]]
         scope = getattr(ops.mxfp8_quantize, "unswizzled_scope", nullcontext)
         with scope():
+            normed = ops.mxfp8_rmsnorm_quantize(x, self.blocks[0].norm1, eps)
             for i, block in enumerate(self.blocks):
                 cu_seqlens = layout["cu_full"] if i in c.fullatt_block_indexes else layout["cu_window"]
-                normed = ops.mxfp8_quantize(ops.rms_norm(x, block.norm1, eps))
                 qkv = ops.mxfp8_qkv_rope_epilogue(normed, block.quantized("qkv_weight"), block.qkv_bias,
                                                   cos, sin, heads, d)
                 q, k, v = qkv.view(n, 3, heads, d).unbind(1)
                 o = ops.varlen_attention(q, k, v, cu_seqlens).reshape(n, -1)
-                x = ops.mxfp8_gemm_epilogue(ops.mxfp8_quantize(o), block.quantized("proj_weight"), block.proj_bias,
-                                            residual=x)
-                normed = ops.mxfp8_quantize(ops.rms_norm(x, block.norm2, eps))
+                o_proj = ops.mxfp8_gemm_epilogue(ops.mxfp8_quantize(o), block.quantized("proj_weight"), block.proj_bias)
+                x, normed = ops.mxfp8_add_rms_norm_quantize(o_proj, x, block.norm2, eps)
                 gu = ops.mxfp8_gemm_epilogue(normed, block.quantized("gate_up_weight"), block.gate_up_bias)
                 hidden = ops.mxfp8_silu_mul_quantize(gu)
-                x = ops.mxfp8_gemm_epilogue(hidden, block.quantized("down_weight"), block.down_bias, residual=x)
-            normed = ops.rms_norm(x, self.merger.norm, eps)
+                down_proj = ops.mxfp8_gemm_epilogue(hidden, block.quantized("down_weight"), block.down_bias)
+                if i + 1 < len(self.blocks):
+                    x, normed = ops.mxfp8_add_rms_norm_quantize(down_proj, x, self.blocks[i + 1].norm1, eps)
+                else:
+                    _, normed = ops.add_rms_norm(down_proj, x, self.merger.norm, eps)
             merged = self._gemm(normed.reshape(-1, self.merge_width), self.merger, "fc1_weight",
                                 self.merger.fc1_bias, activation="gelu", out_quant=True)
             return self._gemm(merged, self.merger, "fc2_weight", self.merger.fc2_bias)[layout["reverse_index"]]
