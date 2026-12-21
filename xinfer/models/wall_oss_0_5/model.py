@@ -31,6 +31,7 @@ from torch import nn
 from xinfer.models.layers.basic import Linear, RMSNorm
 from xinfer.models.layers.decoder import DecoderLayer
 from xinfer.models.layers.image_pack import ImagePack
+from xinfer.models.layers.quantization import QuantConfig, active_quant, process_weights, quant_config, use_quant
 from xinfer.models.layers.rotary import MRope, inverse_frequencies, mrope_cos_sin
 from xinfer.models.layers.vision.qwen2_5_vit import VisionTower, VisionTowerConfig
 from xinfer.loader import SafetensorsCheckpoint, Source, load_mapped
@@ -47,14 +48,20 @@ from xinfer.models.interface import (
 )
 from xinfer.models.processing import view_inputs
 from xinfer.models.wall_oss_0_5.config import WallOSS05Config
-from xinfer.models.wall_oss_0_5.optimized import (OPTIMIZED_STAGE_OPS, OptimizedAction, OptimizedPrefill,
-                                              OptimizedVision, compact_rope, optimized_weight_mapping)
+from xinfer.models.wall_oss_0_5.optimized import (OPTIMIZED_STAGE_OPS, QUANT_METHODS, OptimizedAction,
+                                                  OptimizedPrefill, OptimizedVision, compact_rope,
+                                                  optimized_weight_mapping)
 from xinfer.models.wall_oss_0_5.processing import pad_prompt
-from xinfer.ops import active_ops
+from xinfer.ops import active_ops, use_ops
 
 DTYPE = torch.bfloat16
 
 NUMERICS = ("optimized", "reference")
+QUANT_GROUPS = ("vision", "prefill")
+QUANT_PRESETS = {
+    "bf16": QuantConfig(),
+    "mxfp8": QuantConfig(groups={group: "mxfp8" for group in QUANT_GROUPS}),
+}
 FLOW_TIME_SCALE = 0.999  # Wall-X noise scheduler ``s``: the last Euler step ends at t = 0.999
 TIME_EMBED_MAX_PERIOD = 10000.0
 
@@ -205,10 +212,13 @@ class WallOSS05(VLAModel, nn.Module):
     }
 
     def __init__(self, config: WallOSS05Config, checkpoint: Path, *, embedding_rows: int, processing=None,
-                 numerics: str = "optimized"):
+                 numerics: str = "optimized", quant=None):
         nn.Module.__init__(self)
+        quant = dict(quant or {})
         if numerics not in NUMERICS:
             raise ValueError(f"numerics must be one of {NUMERICS}, got {numerics!r}")
+        if quant and numerics != "optimized":
+            raise ValueError("quantized GEMMs need numerics='optimized'")
         self.numerics = numerics
         self.config = config
         self.checkpoint = Path(checkpoint)
@@ -226,12 +236,17 @@ class WallOSS05(VLAModel, nn.Module):
         self.register_buffer("inv_freq", inverse_frequencies(config.head_dim, config.rope_theta), persistent=False)
         self.register_buffer("action_min", torch.empty(0), persistent=False)
         self.register_buffer("action_delta", torch.empty(0), persistent=False)
+        self._op_table = active_ops()
         if numerics == "optimized":
-            self.vision = OptimizedVision(vision_config(config))
-            self.prefill_stack = OptimizedPrefill(config)
+            self._quant_groups = dict(quant)
+            self.vision = OptimizedVision(vision_config(config), quant=quant.get("vision"))
+            self.prefill_stack = OptimizedPrefill(config, quant=quant.get("prefill"))
             self.action_head = ActionHead(self.action_dim, config.experts[1].hidden_size)
             self.action = OptimizedAction(config, self.action_head)
             return
+        ref_quant = active_quant()
+        self._quant_groups = {g: ref_quant.method_for(g) for g in QUANT_GROUPS
+                              if ref_quant.method_for(g) != "bf16"}
         self.vision = VisionTower(vision_config(config))
         self.rope = MRope(config.mrope_section)
 
@@ -262,8 +277,10 @@ class WallOSS05(VLAModel, nn.Module):
                 ``xinfer.ops.use_ops`` when the model is built, so callers build inside that context.
             processing: ``ProcessingConfig``, dict or ``None`` for the input processor.
             norm_key: Key suffix of the action statistics (``min.<key>``, ``delta.<key>``).
-            quantization: ``None`` or ``"bf16"`` (the only precision).
-            numerics: ``"optimized"`` (the CUDA backend's kernels, ``xinfer/models/wall_oss_0_5/optimized.py``) or
+            quantization: ``None`` or ``"bf16"``; ``"mxfp8"`` (the GEMMs of the ViT blocks/merger and prompt stream in
+                MXFP8, the action stage BF16); or a ``QuantConfig`` / dict mapping ``"vision"`` and ``"prefill"`` to
+                ``"bf16"`` or ``"mxfp8"``.
+            numerics: ``"optimized"`` (the backend kernels, ``xinfer/models/wall_oss_0_5/optimized.py``) or
                 ``"reference"`` (the Wall-X eager model).
 
         Returns:
@@ -273,12 +290,25 @@ class WallOSS05(VLAModel, nn.Module):
             ValueError: Another quantization or an unknown ``numerics``, or an action normalizer that is not
                 ``[action_horizon, action_dim]``.
         """
-        if quantization not in (None, "bf16"):
-            raise ValueError(f"WALL-OSS-0.5 runs in BF16; quantization {quantization!r} is not supported")
+        quant = quant_config(quantization, QUANT_PRESETS)
+        if (quant.default != "bf16" or quant.options or not set(quant.groups).issubset(QUANT_GROUPS)
+                or not set(quant.groups.values()).issubset({"bf16", *QUANT_METHODS})):
+            raise ValueError(f"{cls.__name__} runs in BF16 with optional {'/'.join(QUANT_METHODS)} GEMMs in "
+                             f"{QUANT_GROUPS}; quantization {quantization!r} is not supported")
+        stages = {group: quant.method_for(group) for group in QUANT_GROUPS if quant.method_for(group) != "bf16"}
         config = WallOSS05Config.load(path)
         checkpoint = SafetensorsCheckpoint(path)
         rows = checkpoint.shape("model.embed_tokens.weight")[0]
-        model = cls(config, Path(path), embedding_rows=rows, processing=processing, numerics=numerics)
+        if numerics == "reference" and stages:
+            tower_cfg = vision_config(config)
+            ref_groups = dict(stages)
+            if "vision" in ref_groups and tower_cfg.in_features % 32:
+                ref_groups["vision.patch_embed"] = "bf16"
+            with use_quant(QuantConfig(groups=ref_groups)):
+                model = cls(config, Path(path), embedding_rows=rows, processing=processing, numerics=numerics)
+            model._quant_groups = dict(stages)
+        else:
+            model = cls(config, Path(path), embedding_rows=rows, processing=processing, numerics=numerics, quant=stages)
         mapping = (optimized_weight_mapping if numerics == "optimized" else weight_mapping)(model)
         model.load_report = load_mapped(model, mapping, checkpoint, device=device)
         stats = torch.load(Path(path) / "normalizer_action.pth", map_location="cpu", weights_only=True)
@@ -286,7 +316,16 @@ class WallOSS05(VLAModel, nn.Module):
         model.action_delta = stats[f"delta.{norm_key}"].to(torch.float32)
         if model.action_min.shape != (config.action_horizon, config.action_dim):
             raise ValueError("action normalizer does not match the action horizon and dimension")
-        return model.to(device).eval()
+        model = model.to(device).eval()
+        if numerics == "optimized":
+            with use_ops(model._op_table):
+                for stage in (model.vision, model.prefill_stack):
+                    if stage.quant is not None:
+                        stage.quantize_weights()
+        elif stages:
+            with use_ops(model._op_table):
+                process_weights(model)
+        return model
 
     # ------------------------------------------------------- model interface
     def capabilities(self) -> Capabilities:
@@ -298,7 +337,17 @@ class WallOSS05(VLAModel, nn.Module):
             ``1 .. config.rtc_max_delay``; and ``stage_ops``.
         """
         optimized = self.numerics == "optimized"
-        stage_ops = OPTIMIZED_STAGE_OPS if optimized else self.stage_ops
+        if optimized:
+            stage_ops = dict(OPTIMIZED_STAGE_OPS, vision=self.vision.stage_ops,
+                             prefill=self.prefill_stack.stage_ops)
+        else:
+            stage_ops = dict(self.stage_ops)
+            if self._quant_groups.get("vision") == "mxfp8":
+                stage_ops["vision"] = ("rms_norm", "mxfp8_quantize", "mxfp8_gemm", "mxfp8_silu_mul_quantize",
+                                       "rotary_embedding", "varlen_attention", "gelu", "linear")
+            if self._quant_groups.get("prefill") == "mxfp8":
+                stage_ops["prefill"] = ("mxfp8_rmsnorm_quantize", "mxfp8_quantize", "mxfp8_gemm_rope",
+                                        "mxfp8_gemm_silu_mul", "mxfp8_gemm_residual", "causal_attention")
         return Capabilities(
             # Vision and prefill are written for one request (packed image rows,
             # per-request prompt length); the reference action stage takes batches of
