@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 468" width="980" height="468">
+
+  <defs>
+    <style>
+      .bg { fill: #ffffff; }
+      .title { font: 700 15.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+      .sub { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #475569; }
+      .h2 { font: 700 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+      .lbl { font: 600 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #1e293b; }
+      .txt { font: 400 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #334155; }
+      .mono { font: 500 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #0f172a; }
+      .small { font: 400 9.8px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #64748b; }
+      .badge { font: 700 10px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #ffffff; }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 8.5 5 L 0 8.8 z" fill="#475569" />
+    </marker>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 8.5 5 L 0 8.8 z" fill="#1d4ed8" />
+    </marker>
+    <marker id="arrowRed" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 8.5 5 L 0 8.8 z" fill="#b91c1c" />
+    </marker>
+  </defs>
+
+  <rect class="bg" fill="#ffffff" width="980" height="468" rx="8"/>
+  <text x="24" y="32" class="title" fill="#0f172a">Figure 1. Three-Layer RTOS Graph-Theoretic Scheduler Architecture (Zero Changes to xinfer/ops/)</text>
+  <text x="24" y="51" class="sub" fill="#475569">Strict separation of policy-agnostic execution mechanism, stage-agnostic DAG policy, and dual-section YAML configuration</text>
+
+  <!-- Layer 3: YAML Configuration -->
+  <rect x="24" y="72" width="270" height="368" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <rect x="24" y="72" width="270" height="32" rx="8" fill="#0f766e"/>
+  <text x="38" y="92" class="badge" fill="#ffffff">LAYER 3 · DECLARATIVE YAML CONFIG</text>
+  <text x="38" y="122" class="mono" fill="#0f172a">xinfer/config/realtime/&lt;model&gt;/&lt;arch&gt;-&lt;q&gt;.yaml</text>
+
+  <rect x="38" y="136" width="242" height="128" rx="6" fill="#ffffff" stroke="#99f6e4" stroke-width="1.2"/>
+  <text x="48" y="154" class="h2" fill="#0f172a">hardware_profile (Calibrated Truth)</text>
+  <text x="48" y="173" class="txt" fill="#334155">• Stage P50/P95/P99 timings c(v, B)</text>
+  <text x="48" y="190" class="txt" fill="#334155">• Directed interference matrix α(u ∥ v)</text>
+  <text x="48" y="207" class="txt" fill="#334155">• CUDA stream priorities (sink = -1)</text>
+  <text x="48" y="224" class="txt" fill="#334155">• Ingress GPU JPEG decode config</text>
+  <text x="48" y="242" class="small" fill="#64748b">Generated via benchmarks/rt_calibrate.py</text>
+  <text x="48" y="256" class="small" fill="#64748b">Strict schema_version: 1 validation</text>
+
+  <rect x="38" y="276" width="242" height="96" rx="6" fill="#ffffff" stroke="#99f6e4" stroke-width="1.2"/>
+  <text x="48" y="294" class="h2" fill="#0f172a">policy (Algorithmic Knobs)</text>
+  <text x="48" y="313" class="txt" fill="#334155">• default_budget_ms, wire_headroom_ms</text>
+  <text x="48" y="330" class="txt" fill="#334155">• ewma_alpha (online duration blend)</text>
+  <text x="48" y="347" class="txt" fill="#334155">• enable_blocking_guard / wave_coalescing</text>
+  <text x="48" y="364" class="small" fill="#64748b">Regime caps derived directly by TaskDAG</text>
+
+  <rect x="38" y="384" width="242" height="42" rx="6" fill="#ecfdf5" stroke="#10b981" stroke-width="1.2"/>
+  <text x="48" y="401" class="lbl" fill="#1e293b">TaskDAG (dag.py)</text>
+  <text x="48" y="417" class="small" fill="#64748b">Topo DP, L(v), κ(v), C_unbatched, α checks</text>
+
+  <!-- Layer 2: Graph Policy -->
+  <rect x="328" y="72" width="310" height="368" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <rect x="328" y="72" width="310" height="32" rx="8" fill="#1d4ed8"/>
+  <text x="342" y="92" class="badge" fill="#ffffff">LAYER 2 · STAGE-AGNOSTIC GRAPH POLICY</text>
+  <text x="342" y="122" class="mono" fill="#0f172a">DAGSlackScheduler (policy.py) + Forecaster</text>
+
+  <rect x="342" y="136" width="282" height="64" rx="6" fill="#ffffff" stroke="#bfdbfe" stroke-width="1.2"/>
+  <text x="352" y="154" class="lbl" fill="#1e293b">1. EDF Admission &amp; Period Forecasting</text>
+  <text x="352" y="170" class="txt" fill="#334155">PhaseArrivalForecaster locks Tᵢ &amp; demand rate λ</text>
+  <text x="352" y="186" class="small" fill="#64748b">Tightens budget → max(Tᵢ - wire-headroom, floor)</text>
+
+  <rect x="342" y="210" width="282" height="66" rx="6" fill="#ffffff" stroke="#bfdbfe" stroke-width="1.2"/>
+  <text x="352" y="228" class="lbl" fill="#1e293b">2. NP-EDF Blocking Guard &amp; Shared-Slack RTA</text>
+  <text x="352" y="244" class="txt" fill="#334155">Bounded deferral before imminent urgent release</text>
+  <text x="352" y="260" class="small" fill="#64748b">ActiveLedger verifies α-stretched finish ≤ dᵢ</text>
+
+  <rect x="342" y="286" width="282" height="66" rx="6" fill="#ffffff" stroke="#bfdbfe" stroke-width="1.2"/>
+  <text x="352" y="304" class="lbl" fill="#1e293b">3. Pareto Edge Pairing &amp; Wave Coalescing</text>
+  <text x="352" y="320" class="txt" fill="#334155">Slack-bounded hold when Δc(v, B→B') &gt; wait</text>
+  <text x="352" y="336" class="small" fill="#64748b">Hard rescue timer guarantees zero deadline harm</text>
+
+  <rect x="342" y="362" width="282" height="64" rx="6" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.2"/>
+  <text x="352" y="381" class="lbl" fill="#1e293b">Output: Pure DispatchCommand</text>
+  <text x="352" y="398" class="mono" fill="#0f172a">(stage, requests, lane_index, stream_id, dur)</text>
+  <text x="352" y="414" class="small" fill="#64748b">Zero hardcoded stage names · Zero CUDA/Torch calls</text>
+
+  <!-- Layer 1: Mechanism Kernel -->
+  <rect x="672" y="72" width="284" height="368" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <rect x="672" y="72" width="284" height="32" rx="8" fill="#7c2d12"/>
+  <text x="686" y="92" class="badge" fill="#ffffff">LAYER 1 · POLICY-AGNOSTIC KERNEL</text>
+  <text x="686" y="122" class="mono" fill="#0f172a">DispatchKernel (kernel.py) + Engine</text>
+
+  <rect x="686" y="136" width="256" height="58" rx="6" fill="#ffffff" stroke="#fed7aa" stroke-width="1.2"/>
+  <text x="696" y="154" class="lbl" fill="#1e293b">IngressHeap (EDF Decode Queue)</text>
+  <text x="696" y="170" class="txt" fill="#334155">Batched GPU JPEG decode sorted by (dᵢ, seq)</text>
+  <text x="696" y="185" class="small" fill="#64748b">Frontend _PriorityExecutor (finish 0 &gt; prepare 1)</text>
+
+  <rect x="686" y="204" width="256" height="58" rx="6" fill="#ffffff" stroke="#fed7aa" stroke-width="1.2"/>
+  <text x="696" y="222" class="lbl" fill="#1e293b">VertexRunQueue (Event Gating)</text>
+  <text x="696" y="238" class="txt" fill="#334155">Promotes dep_waiting → ready via event.query()</text>
+  <text x="696" y="253" class="small" fill="#64748b">N=1 zero-bubble chaining on idle GPU</text>
+
+  <rect x="686" y="272" width="256" height="62" rx="6" fill="#ffffff" stroke="#fed7aa" stroke-width="1.2"/>
+  <text x="696" y="290" class="lbl" fill="#1e293b">ActiveLedger &amp; WakeupMultiplexer</text>
+  <text x="696" y="306" class="txt" fill="#334155">Tracks α-adjusted progress p∈[0,1] &amp; end ETA</text>
+  <text x="696" y="322" class="small" fill="#64748b">Sub-ms precision wakeup to next ETA / rescue</text>
+
+  <rect x="686" y="344" width="256" height="82" rx="6" fill="#fff7ed" stroke="#ea580c" stroke-width="1.3"/>
+  <text x="696" y="362" class="lbl" fill="#1e293b">Engine CUDA Streams &amp; Graphs</text>
+  <text x="696" y="378" class="txt" fill="#334155">• Priority streams (sink -1, upstream 0)</text>
+  <text x="696" y="394" class="txt" fill="#334155">• Zero-alloc MergedInputs.copy_into()</text>
+  <text x="696" y="411" class="lbl" fill="#b91c1c">• xinfer/ops/ unmodified (0 lines diff)</text>
+
+  <!-- Connecting arrows -->
+  <line x1="294" y1="252" x2="326" y2="252" stroke="#475569" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <line x1="638" y1="392" x2="670" y2="392" stroke="#1d4ed8" stroke-width="1.8" marker-end="url(#arrowBlue)"/>
+  <path d="M 672 298 L 654 298 L 654 242 L 640 242" fill="none" stroke="#475569" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+</svg>

@@ -100,13 +100,15 @@ Single-accelerator measurements from `benchmarks/performance.py` using the produ
       <th scope="col" rowspan="2">Precision and stages</th>
       <th scope="col" rowspan="2">Accelerator</th>
       <th scope="col">Single-request latency</th>
-      <th scope="col" colspan="3">Closed-loop fleet serving</th>
+      <th scope="col" colspan="3">Closed-loop fleet serving (FIFO)</th>
+      <th scope="col">Real-time scheduler</th>
     </tr>
     <tr>
       <th scope="col">P50</th>
       <th scope="col">Capacity (robots)</th>
       <th scope="col">Server P50 / P95 at capacity</th>
       <th scope="col">Peak throughput</th>
+      <th scope="col">Capacity · Server P50 / P95 · Peak</th>
     </tr>
   </thead>
   <tbody>
@@ -118,6 +120,7 @@ Single-accelerator measurements from `benchmarks/performance.py` using the produ
       <td>14</td>
       <td>85 / 107 ms</td>
       <td>81.3 req/s</td>
+      <td>15 · 102 / 124 ms · 87.5 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-1.0-Nano</td>
@@ -127,6 +130,7 @@ Single-accelerator measurements from `benchmarks/performance.py` using the produ
       <td>25</td>
       <td>67 / 88 ms</td>
       <td>141.0 req/s</td>
+      <td>28 · 116 / 146 ms · 153.2 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-1.0-Nano</td>
@@ -136,6 +140,7 @@ Single-accelerator measurements from `benchmarks/performance.py` using the produ
       <td>15</td>
       <td>129 / 164 ms</td>
       <td>84.5 req/s</td>
+      <td>15 · 146 / 184 ms · 81.9 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-1.0-Nano</td>
@@ -145,6 +150,7 @@ Single-accelerator measurements from `benchmarks/performance.py` using the produ
       <td>19</td>
       <td>117 / 151 ms</td>
       <td>104.5 req/s</td>
+      <td>18 · 98 / 145 ms · 99.3 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-0.5</td>
@@ -154,6 +160,7 @@ Single-accelerator measurements from `benchmarks/performance.py` using the produ
       <td>5</td>
       <td>113 / 132 ms</td>
       <td>30.7 req/s</td>
+      <td>5 · 117 / 130 ms · 27.5 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-0.5</td>
@@ -163,25 +170,26 @@ Single-accelerator measurements from `benchmarks/performance.py` using the produ
       <td>7</td>
       <td>95 / 111 ms</td>
       <td>42.9 req/s</td>
+      <td>8 · 94 / 116 ms · 43.9 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-1.0-Nano</td>
       <td>BF16</td>
       <td>Jetson AGX Thor</td>
       <td>TBD</td>
-      <td colspan="3">TBD</td>
+      <td colspan="4">TBD</td>
     </tr>
     <tr>
       <td>WALL-OSS-1.0-Nano</td>
       <td>NVFP4 vision and prefill</td>
       <td>RTX 5090</td>
       <td>TBD</td>
-      <td colspan="3">TBD</td>
+      <td colspan="4">TBD</td>
     </tr>
   </tbody>
 </table>
 
-Server P50 / P95 is measured at the listed robot capacity. Peak throughput is the highest steady-state rate across tested loads and rounds.
+Server P50 / P95 is measured at the listed robot capacity. Peak throughput is the highest steady-state rate across tested loads and rounds. The **Real-time scheduler** column (`--scheduler realtime`) covers calibrated RTX 5090 (`benchmarks/performance.py`, e.g., MXFP8 at 25 robots Server P95 `183 → 152 ms`, WALL-OSS-0.5 BF16 at 4 robots `91 / 114 ms`, `0.0%` deadline miss vs. FIFO `11.9%`) and Ascend 950DT (`benchmarks/rt_eval.py` with DVPP preprocessing, e.g., WALL-OSS-0.5 MXFP8 expanding zero-DMR capacity to 8 robots at `94 / 116 ms` and `43.9 req/s`, and lowering 7-robot P95 from `88.8` to `70.4 ms`); see the [real-time scheduler guide](docs/realtime_scheduler.md).
 
 ## WALL-OSS-1.0-Nano in Production: Parcel Sorting
 
@@ -207,7 +215,7 @@ See the [benchmark guide](docs/benchmark.md) for commands and the [Nano validati
 | Task | Guides |
 |---|---|
 | Deploy | [Serving](docs/serving.md) · [Configuration](docs/configuration.md) · [Metrics](docs/metrics.md) |
-| Optimize | [Kernels](docs/kernels.md) · [RPU operators](docs/rpu_ops.md) · [Quantization](docs/quantization.md) · [Precision](docs/precision.md) · [Profiling](docs/profiling.md) |
+| Optimize | [Kernels](docs/kernels.md) · [RPU operators](docs/rpu_ops.md) · [Quantization](docs/quantization.md) · [Precision](docs/precision.md) · [Profiling](docs/profiling.md) · [Real-time scheduler](docs/realtime_scheduler.md) |
 | Extend | [Architecture and design](docs/design.md) · [Model interface](xinfer/models/interface.py) |
 
 ## Citation

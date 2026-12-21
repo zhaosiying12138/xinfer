@@ -7,6 +7,8 @@ English | [简体中文](benchmark.zh-CN.md)
 | `benchmarks/request_latency.py` | single-request latency of a model served in process, without network |
 | `benchmarks/robot_load.py` | latency with virtual robots over the network, against a running service |
 | `benchmarks/performance.py` | one row of the [performance table](performance.md): both of the above in the table's protocol |
+| `benchmarks/rt_calibrate.py` | hardware-calibrated stage timings and interference matrix for a [real-time scheduler](realtime_scheduler.md) YAML profile |
+| `benchmarks/rt_eval.py` | mixed-criticality, bursty-fleet, and scheduler CPU overhead evaluation |
 
 Results stay outside Git.
 

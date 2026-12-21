@@ -100,13 +100,15 @@ WALL-OSS-0.5 需要使用[内部 checkpoint 布局](docs/models/wall_oss_0_5.zh-
       <th scope="col" rowspan="2">精度与阶段</th>
       <th scope="col" rowspan="2">加速器</th>
       <th scope="col">单请求时延</th>
-      <th scope="col" colspan="3">闭环并发服务</th>
+      <th scope="col" colspan="3">闭环并发服务（FIFO）</th>
+      <th scope="col">实时调度器</th>
     </tr>
     <tr>
       <th scope="col">P50</th>
       <th scope="col">容量（台）</th>
       <th scope="col">容量点服务端 P50 / P95</th>
       <th scope="col">峰值吞吐</th>
+      <th scope="col">容量 · 服务端 P50 / P95 · 峰值吞吐</th>
     </tr>
   </thead>
   <tbody>
@@ -118,6 +120,7 @@ WALL-OSS-0.5 需要使用[内部 checkpoint 布局](docs/models/wall_oss_0_5.zh-
       <td>14</td>
       <td>85 / 107 ms</td>
       <td>81.3 req/s</td>
+      <td>15 · 102 / 124 ms · 87.5 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-1.0-Nano</td>
@@ -127,6 +130,7 @@ WALL-OSS-0.5 需要使用[内部 checkpoint 布局](docs/models/wall_oss_0_5.zh-
       <td>25</td>
       <td>67 / 88 ms</td>
       <td>141.0 req/s</td>
+      <td>28 · 116 / 146 ms · 153.2 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-1.0-Nano</td>
@@ -136,6 +140,7 @@ WALL-OSS-0.5 需要使用[内部 checkpoint 布局](docs/models/wall_oss_0_5.zh-
       <td>15</td>
       <td>129 / 164 ms</td>
       <td>84.5 req/s</td>
+      <td>15 · 146 / 184 ms · 81.9 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-1.0-Nano</td>
@@ -145,6 +150,7 @@ WALL-OSS-0.5 需要使用[内部 checkpoint 布局](docs/models/wall_oss_0_5.zh-
       <td>19</td>
       <td>117 / 151 ms</td>
       <td>104.5 req/s</td>
+      <td>18 · 98 / 145 ms · 99.3 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-0.5</td>
@@ -154,6 +160,7 @@ WALL-OSS-0.5 需要使用[内部 checkpoint 布局](docs/models/wall_oss_0_5.zh-
       <td>5</td>
       <td>113 / 132 ms</td>
       <td>30.7 req/s</td>
+      <td>5 · 117 / 130 ms · 27.5 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-0.5</td>
@@ -163,25 +170,26 @@ WALL-OSS-0.5 需要使用[内部 checkpoint 布局](docs/models/wall_oss_0_5.zh-
       <td>7</td>
       <td>95 / 111 ms</td>
       <td>42.9 req/s</td>
+      <td>8 · 94 / 116 ms · 43.9 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-1.0-Nano</td>
       <td>BF16</td>
       <td>Jetson AGX Thor</td>
       <td>TBD</td>
-      <td colspan="3">TBD</td>
+      <td colspan="4">TBD</td>
     </tr>
     <tr>
       <td>WALL-OSS-1.0-Nano</td>
       <td>视觉和预填充 NVFP4</td>
       <td>RTX 5090</td>
       <td>TBD</td>
-      <td colspan="3">TBD</td>
+      <td colspan="4">TBD</td>
     </tr>
   </tbody>
 </table>
 
-服务端 P50 / P95 在表中所列的机器人数下测得。峰值吞吐取各并发档位和轮次中的最高稳态速率。
+服务端 P50 / P95 在表中所列的机器人数下测得。峰值吞吐取各并发档位和轮次中的最高稳态速率。**实时调度器**列（`--scheduler realtime`）汇总了 RTX 5090（`benchmarks/performance.py`，例如 MXFP8 25 台服务端 P95 `183 → 152 ms`，WALL-OSS-0.5 BF16 4 台 `91 / 114 ms`、`0.0%` 超期对比 FIFO `11.9%`）与昇腾 950DT（`benchmarks/rt_eval.py` 启用 DVPP 预处理，例如 WALL-OSS-0.5 MXFP8 零超期容量扩至 8 台 `94 / 116 ms`、`43.9 req/s`，并将 7 台 P95 从 `88.8` 降至 `70.4 ms`）实测结果；详见[实时调度器指南](docs/realtime_scheduler.zh-CN.md)。
 
 ## WALL-OSS-1.0-Nano 生产应用：包裹分拣
 
@@ -207,7 +215,7 @@ WALL-OSS-0.5 需要使用[内部 checkpoint 布局](docs/models/wall_oss_0_5.zh-
 | 任务 | 指南 |
 |---|---|
 | 部署 | [服务](docs/serving.zh-CN.md) · [配置](docs/configuration.zh-CN.md) · [监控指标](docs/metrics.zh-CN.md) |
-| 优化 | [算子](docs/kernels.zh-CN.md) · [RPU 算子](docs/rpu_ops.zh-CN.md) · [量化](docs/quantization.zh-CN.md) · [精度](docs/precision.zh-CN.md) · [性能剖析](docs/profiling.zh-CN.md) |
+| 优化 | [算子](docs/kernels.zh-CN.md) · [RPU 算子](docs/rpu_ops.zh-CN.md) · [量化](docs/quantization.zh-CN.md) · [精度](docs/precision.zh-CN.md) · [性能剖析](docs/profiling.zh-CN.md) · [实时调度器](docs/realtime_scheduler.zh-CN.md) |
 | 扩展 | [架构与设计](docs/design.zh-CN.md) · [模型接口](xinfer/models/interface.py) |
 
 ## 引用

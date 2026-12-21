@@ -7,6 +7,8 @@
 | `benchmarks/request_latency.py` | 进程内服务的模型的单请求时延，不经过网络 |
 | `benchmarks/robot_load.py` | 虚拟机器人经网络对运行中的服务测得的时延 |
 | `benchmarks/performance.py` | [性能表](performance.zh-CN.md)中的一行：按该表的口径运行上面两项 |
+| `benchmarks/rt_calibrate.py` | 为[实时调度器](realtime_scheduler.zh-CN.md) YAML 档案标定硬件阶段耗时与干涉矩阵 |
+| `benchmarks/rt_eval.py` | 混合关键度、突发车队与调度器 CPU 开销评测 |
 
 结果不纳入 Git。
 

@@ -8,9 +8,9 @@ These BF16 measurements used one WALL-OSS-1.0-Nano checkpoint on an NVIDIA GeFor
 
 On November 13, 2026, the optimized composition ran on an otherwise idle RTX 5090 (SM120) with PyTorch 2.10.0+cu130, flash-attn 2.8.3.post1 and xcompute `7336b0d` with `layout="kn"`.
 
-| In-process request P50 | Robots per GPU | Server P50 at capacity | Server P95 at capacity | Highest measured throughput |
-|---|---|---|---|---|
-| 22.3 ms | 14 | 85 ms | 107 ms | 81.3 requests/s |
+| In-process request P50 | Robots per GPU | Server P50 at capacity | Server P95 at capacity | Highest measured throughput | Real-time scheduler (robots · P50 / P95 · peak) |
+|---|---|---|---|---|---|
+| 22.3 ms | 14 | 85 ms | 107 ms | 81.3 requests/s | 15 · 102 / 124 ms · 87.5 requests/s |
 
 For single-request latency, the benchmark processed captured requests in process, each with three camera JPEGs. Image decoding and resizing ran on the GPU. It called `Policy.warmup` with the full 216-request capture, then cycled through the requests in order, discarded the first five calls and timed the next 50.
 

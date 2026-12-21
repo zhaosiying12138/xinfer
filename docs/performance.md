@@ -11,13 +11,15 @@ Single-accelerator measurements for WALL-OSS-1.0-Nano from `benchmarks/performan
       <th scope="col" rowspan="2">Precision and stages</th>
       <th scope="col" rowspan="2">Accelerator</th>
       <th scope="col">Single-request latency</th>
-      <th scope="col" colspan="3">Closed-loop fleet serving</th>
+      <th scope="col" colspan="3">Closed-loop fleet serving (FIFO)</th>
+      <th scope="col">Real-time scheduler</th>
     </tr>
     <tr>
       <th scope="col">P50</th>
       <th scope="col">Capacity (robots)</th>
       <th scope="col">Server P50 / P95 at capacity</th>
       <th scope="col">Peak throughput</th>
+      <th scope="col">Capacity · Server P50 / P95 · Peak</th>
     </tr>
   </thead>
   <tbody>
@@ -29,6 +31,7 @@ Single-accelerator measurements for WALL-OSS-1.0-Nano from `benchmarks/performan
       <td>14</td>
       <td>85 / 107 ms</td>
       <td>81.3 req/s</td>
+      <td>15 · 102 / 124 ms · 87.5 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-1.0-Nano</td>
@@ -38,6 +41,7 @@ Single-accelerator measurements for WALL-OSS-1.0-Nano from `benchmarks/performan
       <td>25</td>
       <td>67 / 88 ms</td>
       <td>141.0 req/s</td>
+      <td>28 · 116 / 146 ms · 153.2 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-1.0-Nano</td>
@@ -47,6 +51,7 @@ Single-accelerator measurements for WALL-OSS-1.0-Nano from `benchmarks/performan
       <td>15</td>
       <td>129 / 164 ms</td>
       <td>84.5 req/s</td>
+      <td>15 · 146 / 184 ms · 81.9 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-1.0-Nano</td>
@@ -56,6 +61,7 @@ Single-accelerator measurements for WALL-OSS-1.0-Nano from `benchmarks/performan
       <td>19</td>
       <td>117 / 151 ms</td>
       <td>104.5 req/s</td>
+      <td>18 · 98 / 145 ms · 99.3 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-0.5</td>
@@ -65,6 +71,7 @@ Single-accelerator measurements for WALL-OSS-1.0-Nano from `benchmarks/performan
       <td>5</td>
       <td>113 / 132 ms</td>
       <td>30.7 req/s</td>
+      <td>5 · 117 / 130 ms · 27.5 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-0.5</td>
@@ -74,25 +81,26 @@ Single-accelerator measurements for WALL-OSS-1.0-Nano from `benchmarks/performan
       <td>7</td>
       <td>95 / 111 ms</td>
       <td>42.9 req/s</td>
+      <td>8 · 94 / 116 ms · 43.9 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-1.0-Nano</td>
       <td>BF16</td>
       <td>Jetson AGX Thor</td>
       <td>TBD</td>
-      <td colspan="3">TBD</td>
+      <td colspan="4">TBD</td>
     </tr>
     <tr>
       <td>WALL-OSS-1.0-Nano</td>
       <td>NVFP4 vision and prefill</td>
       <td>RTX 5090</td>
       <td>TBD</td>
-      <td colspan="3">TBD</td>
+      <td colspan="4">TBD</td>
     </tr>
   </tbody>
 </table>
 
-Capacity and server P50 / P95 describe the same robot count. Peak throughput is the highest steady-state request completion rate across all tested robot counts and rounds.
+Capacity and server P50 / P95 describe the same robot count. Peak throughput is the highest steady-state request completion rate across all tested robot counts and rounds. Real-time scheduler entries (`--scheduler realtime`) use calibrated YAML profiles under [xinfer/config/realtime/](../xinfer/config/realtime/); see the [real-time scheduler guide](realtime_scheduler.md) for head-to-head FIFO vs. RTOS numbers (`benchmarks/rt_eval.py` with DVPP preprocessing on Ascend 950DT).
 
 ## Measurement protocol
 
