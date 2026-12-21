@@ -58,7 +58,7 @@ def cuda_platform(device: str) -> Platform:
 
 
 @functools.lru_cache(maxsize=None)
-def _nvimgcodec_decoder(index: int):
+def _nvimgcodec_decoder(index: int, max_num_cpu_threads: int = 2):
     """NVIDIA's nvImageCodec decoder for CUDA device ``index`` and its sRGB decode parameters, one per device; None
     where nvImageCodec is not installed or has no decoder for the device (the capability ``device_images``).
 
@@ -70,7 +70,7 @@ def _nvimgcodec_decoder(index: int):
     try:
         from nvidia import nvimgcodec
 
-        return (nvimgcodec.Decoder(device_id=index, max_num_cpu_threads=2),
+        return (nvimgcodec.Decoder(device_id=index, max_num_cpu_threads=int(max_num_cpu_threads)),
                 nvimgcodec.DecodeParams(color_spec=nvimgcodec.ColorSpec.SRGB))
     except (ImportError, OSError, RuntimeError):  # not installed, or no decoder for this device
         return None
@@ -85,10 +85,10 @@ class CudaJpegDecoder:
     caller never waits. Called from one thread only (the engine's device-image thread).
     """
 
-    def __init__(self, device):
+    def __init__(self, device, *, max_num_cpu_threads: int = 2):
         import torch
 
-        decoder = _nvimgcodec_decoder(device.index)
+        decoder = _nvimgcodec_decoder(device.index, int(max_num_cpu_threads)) or _nvimgcodec_decoder(device.index, 2)
         if decoder is None:
             raise RuntimeError(f'DeviceImage inputs (image_preprocess_device "gpu") need NVIDIA\'s nvImageCodec for '
                                f"{device} (pip install xinfer[gpu-image])")
@@ -101,6 +101,8 @@ class CudaJpegDecoder:
     def __call__(self, jpegs):
         import torch
 
+        if not jpegs:
+            return []
         copying = []
         for event, images in self._copying:
             if event.query():
