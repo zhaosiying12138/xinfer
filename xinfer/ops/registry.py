@@ -245,6 +245,9 @@ class OpTable:
                 def bind(*, layer_index, _i=implementation, _binder=binder):
                     return wrap(replace(_i, function=_binder(layer_index=layer_index)))
                 function.bind = bind
+            scope = getattr(implementation.function, "action_scope", None)
+            if scope is not None:
+                function.action_scope = scope
             selections[name] = replace(implementation, function=function)
         return OpTable(self.platform_name, selections)
 
