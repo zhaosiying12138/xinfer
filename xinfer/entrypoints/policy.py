@@ -20,7 +20,7 @@ from xinfer import ops
 from xinfer.config import ExplicitSettings, apply_image_preprocess_device
 from xinfer.entrypoints import _factory as _engine_factory
 from xinfer.engine.cudagraph import CUDAGraphConfig
-from xinfer.models.interface import PreparedRequest, connect
+from xinfer.models.interface import PreparedRequest, bind_image_prefetch, connect
 from xinfer.models.registry import get_model_class
 from xinfer.platforms import resolve_platform
 
@@ -124,6 +124,7 @@ class Policy:
                     engine_kwargs[name] = value
             self.engine = _engine_factory.create_engine(
                 self.platform, self.model, self.resolved.engine_config(graph_policy), **engine_kwargs)
+            bind_image_prefetch(self._prepare, getattr(self.engine, "image_prefetch", None))
         except BaseException:
             with suppress(BaseException):
                 self._close_processor()

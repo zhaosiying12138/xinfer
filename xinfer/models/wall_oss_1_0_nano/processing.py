@@ -24,8 +24,10 @@ from xinfer.models.interface import BucketSpec, PreparedRequest
 from xinfer.models.registry import WALL_OSS_1_0_NANO_ID
 from xinfer.models.processing import (
     SegmentTokenizer,
+    _view_pool,
     check_image_preprocess_device,
     device_image,
+    device_images_ready,
     is_jpeg,
     map_views,
     source_size,
@@ -367,6 +369,7 @@ class WallOSS10NanoInputProcessor:
     def __init__(
         self, checkpoint: str | Path, model_config: WallOSS10NanoConfig, config: ProcessingConfig | None = None,
     ):
+        self._image_prefetch = None
         checkpoint = Path(checkpoint)
         self.config = processing_config(config)
         self.model_config = model_config
@@ -400,6 +403,9 @@ class WallOSS10NanoInputProcessor:
         self._state_bins = np.linspace(-1, 1, model_config.state_bins + 1)[:-1]
         self._state_min64 = model_config.state_norm.min.astype(np.float64)
         self._state_delta64 = model_config.state_norm.delta.astype(np.float64)
+
+    def bind_image_prefetch(self, prefetch) -> None:
+        self._image_prefetch = prefetch
 
     def _normalize_state(self, x: np.ndarray) -> np.ndarray:
         """``(x - min) / delta · 2 - 1`` in float64, clamped to ``[-1, 1]`` when the checkpoint clamps."""
@@ -510,13 +516,23 @@ class WallOSS10NanoInputProcessor:
 
         if self.config.image_preprocess_device == "gpu":
             # JPEG bytes go to the device decoder; other encodings are decoded here and resized on the device.
-            images = [wire_view(wire(camera)) for camera in c.cameras]
-            images = [image if isinstance(image, np.ndarray) or is_jpeg(image) else decode_image(image)
-                      for image in images]
-            sizes = [resize_sizes(*source_size(image), c.resolution.get(camera.view, -1), c)
-                     for image, camera in zip(images, c.cameras)]
-            images = [device_image(image, size, DEVICE_RESIZE) for image, size in zip(images, sizes)]
-            shapes = [size[-1] for size in sizes]
+            pool = _view_pool()
+
+            def handoff(camera):
+                image = wire_view(wire(camera))
+                if not (isinstance(image, np.ndarray) or is_jpeg(image)):
+                    image = decode_image(image)
+                size = resize_sizes(*source_size(image), c.resolution.get(camera.view, -1), c)
+                return device_image(image, size, DEVICE_RESIZE, prefetch=self._image_prefetch), size[-1]
+
+            futures = [pool.submit(handoff, camera) for camera in c.cameras]
+            images, shapes = [], []
+            for future in futures:
+                image, shape = future.result()
+                images.append(image)
+                shapes.append(shape)
+            # Close this request's hand-over: the device-image thread starts the views' decode wave now.
+            device_images_ready(self._image_prefetch)
         else:
             images = [torch.from_numpy(image) for image in map_views(
                 lambda camera: resize_view(decode_view(wire(camera)), c.resolution.get(camera.view, -1), c), c.cameras)]

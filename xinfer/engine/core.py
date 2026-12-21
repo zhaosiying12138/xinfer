@@ -41,7 +41,7 @@ from typing import Any
 
 import torch
 
-from xinfer.engine import batching
+from xinfer.engine import batching, image_prefetch
 from xinfer.engine.admission_upload import UploadBatcher
 from xinfer.engine.device_images import DeviceImageDecoder
 from xinfer.engine.executor import Lane, _to_device, allocate_outputs
@@ -54,6 +54,12 @@ from xinfer.platforms.devices import device_module_for
 from xinfer.platforms.interface import Platform
 
 logger = logging.getLogger(__name__)
+
+# The device-image thread's prefetch wave cap: the tickets already queued are drained as one
+# start batch up to this many views, and a wave's started views accumulate up to this many
+# before it is flushed (a request's boundary flushes it earlier). Three covers a request's
+# camera views; more would only batch unrelated requests' starts.
+MAX_WAVE_VIEWS = 3
 
 # A failed final synchronize must not let Python destruction return uncertain buffers to an
 # allocator. A successful shutdown retry releases this keepalive; otherwise process exit owns it.
@@ -287,8 +293,10 @@ class Engine:
         # Ascend-only admission policies: NPU ACL H2D launch latency and VDEC channel setup benefit
         # from single-slab batched uploads and prefetched wave image decode, whereas CUDA keeps its
         # direct per-tensor async H2D and nvJPEG stream ordering untouched.
+        self._fast_admission = platform.is_npu
         self._upload_batcher = (UploadBatcher(platform.device, slots=config.max_running_requests)
                                 if platform.is_npu else None)
+        self._prefetch_device = None  # resolved lazily: the device the device-image thread decodes for
 
         self.slots = SlotPool(config.max_running_requests)
         self._queues = {stage: deque() for stage in self.order}
@@ -317,7 +325,10 @@ class Engine:
         self._device_requests: queue.Queue = queue.Queue()
         self._device_ready: list = []
         self._device_inflight = 0
-        self.image_prefetch = None
+        # The entry point binds this handle only to this engine's processor. Frontend processes
+        # have no handle and continue decoding at admission.
+        self.image_prefetch = (image_prefetch.ImagePrefetch(self._device_requests)
+                               if platform.is_npu and self._device_stream is not None else None)
         self._device_thread = threading.Thread(target=self._device_images_loop, name="xinfer-device-images",
                                                daemon=True)
         if start:
@@ -656,6 +667,12 @@ class Engine:
             self._admitted[request.id] = request.admitted_at
             stream = self._upload
             admitted = True
+            try:
+                if self._admit_prefetched(request, stream):
+                    continue
+            except Exception as exc:  # noqa: BLE001 - only this request fails
+                self._fail_request(request, exc, after=self._upload_fence(stream, request))
+                continue
             stream_context = self._stream_context(stream)
             try:
                 with stream_context, span("admit", request=request.id, robot=request.robot):
@@ -691,6 +708,69 @@ class Engine:
                 request.upload_slab = None
             self._fail_device(exc)
             return _CompletionFence(self)
+
+    def _admit_prefetched(self, request: _Request, stream) -> bool:
+        """Assemble a fully prefetched request on the engine thread; False uses the image queue.
+
+        Returns True, with ``request.inputs``/``inputs_ready`` set and the request queued for its first stages,
+        when every ``DeviceImage`` of the request has a completed, error-free prefetch slot decoded for this
+        engine's device (a request without ``DeviceImage`` values takes this path with a single ready event, as
+        before); False, with nothing done, when any view still needs the device-image thread, which then runs
+        today's queue handover unchanged.
+
+        ``slot.view`` is written by the device-image
+        thread only after that view's whole decode was enqueued on the device stream, so reading it here under
+        the GIL means the work is enqueued; the fence event this records at the device stream's *tail* can
+        therefore only complete after it (a concurrent enqueue by the device-image thread makes it later, never
+        earlier). ``inputs_ready`` becomes ``(upload event, fence)`` for such a request; the only consumer that
+        accepts tuples is ``Lane.wait``, and the device-image thread never sees these requests at all.
+        """
+        if not self._fast_admission or self._device_module is None:
+            return False
+        tensors = request.prepared.tensors
+        views = None
+        for name, value in tensors.items():
+            if isinstance(value, DeviceImage):
+                slot = value.prefetch
+                if (slot is None or slot.owner is not self.image_prefetch
+                        or slot.view is None or slot.error is not None):
+                    return False
+                device = slot.device
+                if device is None:
+                    return False
+                if self._prefetch_device is None:
+                    expected = torch.device(self.platform.device)
+                    if expected.index is None:
+                        expected = torch.device(expected.type, self._device_module.current_device())
+                    self._prefetch_device = expected
+                if device != self._prefetch_device:
+                    return False
+                if views is None:
+                    views = {}
+                views[name] = slot.view
+        images = views is not None
+        stream_context = self._stream_context(stream)
+        with stream_context:
+            inputs = self._upload_prepared(request)
+            if images:
+                for name, view in views.items():
+                    inputs[name] = view
+            if stream is None:
+                request.inputs, request.inputs_ready = inputs, None
+            else:
+                # timing-enabled when a stats sink is configured, like the queue-handover path's
+                # admission event: ``_request_stats`` reads elapsed times off ``inputs_ready``
+                ready = self._device_module.Event(enable_timing=self.stats_sink is not None)
+                ready.record(stream)
+                if images and self._device_stream is not None:
+                    fence = self._device_module.Event(enable_timing=self.stats_sink is not None)
+                    fence.record(self._device_stream)
+                    request.inputs, request.inputs_ready = inputs, (ready, fence)
+                else:
+                    request.inputs, request.inputs_ready = inputs, ready
+        self.stats["admission_fast" if images else "admission_no_images"] += 1
+        self._queue_for_first_stages(request)
+        return True
 
     def _upload_prepared(self, request: _Request) -> dict:
         """The request's tensors on the device, plus optional model-derived stage inputs.
@@ -767,12 +847,39 @@ class Engine:
         return DeviceImageDecoder(self.platform.device, **kwargs)
 
     def _device_images_loop(self) -> None:
-        """Device-image thread body: turn each handed-over request's ``DeviceImage`` values into views."""
+        """Device-image thread body: per-view prefetch tickets, then each handed-over request's ``DeviceImage``
+        values turned into views, in queue (admission) order.
+
+        The ``DeviceImageDecoder`` is created on first use. If initialization raises, the request fails and the next
+        one tries again. The work runs on the thread's stream after the request's upload, and an event recorded
+        after it becomes the request's ``inputs_ready`` event, which the lanes wait for on the device. The result,
+        or the exception it raised, goes to ``_device_ready`` and the
+        engine thread is woken. The views are held by the request until it finishes, after its final stage, so no
+        stage reads freed memory. ``None`` closes the decoder on its owning thread and ends the loop.
+        """
         self._bind_device()
         stream = self._device_stream
+        wave = []
+        stash = deque()  # items read ahead of a ticket batch, handled in order
+
+        def flush_wave():
+            if wave:
+                if self._device_error is not None:
+                    self._uncertain_keepalive.extend(wave)
+                    for image in wave:
+                        image.prefetch.error = self._device_error
+                else:
+                    self._prefetch_views(list(wave))
+                wave.clear()
+
         while True:
-            request = self._device_requests.get()
+            request = stash.popleft() if stash else self._device_requests.get()
             if self._device_error is not None:
+                if isinstance(request, image_prefetch.Ticket):
+                    request.image.prefetch.error = self._device_error
+                    continue
+                if isinstance(request, image_prefetch.Boundary):
+                    continue
                 if isinstance(request, _CaptureImageGraphs):
                     request.done.set()
                     continue
@@ -781,7 +888,46 @@ class Engine:
                         self._device_ready.append((request, request.inputs, _CompletionFence(self), self._device_error))
                         self._wake.notify()
                     continue
+            if isinstance(request, image_prefetch.Ticket):
+                # A request's views are handed over back to back and decode as one wave: every
+                # view's media-decoder transaction starts before any frame is fetched, so the hardware
+                # decodes them concurrently. The processor's boundary (or the admission item, or
+                # MAX_WAVE_VIEWS for a processor that sends none) closes the wave.
+                #
+                # The tickets already queued (this request's remaining views)
+                # are drained as one batch and their transactions start under one stream context
+                # and one GIL-releasing C call, in ticket order -- the same starts the per-ticket
+                # path issued, without the interpreter slices the prepare window interleaved
+                # between them. A non-ticket item read ahead goes to ``stash`` and is handled
+                # before anything still queued behind it.
+                tickets = [request]
+                while len(tickets) < MAX_WAVE_VIEWS and not stash:
+                    try:
+                        nxt = self._device_requests.get_nowait()
+                    except queue.Empty:
+                        break
+                    if isinstance(nxt, image_prefetch.Ticket):
+                        tickets.append(nxt)
+                    else:
+                        stash.append(nxt)
+                        break
+                try:
+                    if self._decoder is None:
+                        self._decoder = self._make_decoder()
+                    with self._stream_context(stream), torch.inference_mode():
+                        self._decoder.start_batch([ticket.image for ticket in tickets])
+                except Exception as exc:  # noqa: BLE001 - these requests fail with it when admitted
+                    for ticket in tickets:
+                        ticket.image.prefetch.error = exc
+                for ticket in tickets:
+                    wave.append(ticket.image)
+                    if len(wave) >= MAX_WAVE_VIEWS:
+                        flush_wave()
+                continue
+            flush_wave()
             if isinstance(request, _CaptureImageGraphs):
+                # The engine thread is blocked on ``done``: nothing else captures or synchronizes the
+                # device, which is what graph capture needs here (see the class docstring).
                 try:
                     if self._decoder is not None:
                         captured = self._decoder.capture_image_graphs()
@@ -793,15 +939,17 @@ class Engine:
                 finally:
                     request.done.set()
                 continue
+            if isinstance(request, image_prefetch.Boundary):
+                continue
             if request is None:
                 if self._decoder is not None:
                     if self._device_error is not None:
-                        return
+                        return  # shutdown synchronizes before retrying decoder teardown
                     try:
                         close = getattr(self._decoder, "close", None)
                         if callable(close):
                             close()
-                    except Exception as exc:
+                    except Exception as exc:  # retain the decoder for teardown after shutdown synchronizes
                         logger.exception("could not release the device image decoder")
                         self._fail_device(exc)
                     else:
@@ -829,6 +977,32 @@ class Engine:
             with self._lock:
                 self._device_ready.append((request, inputs, event, error))
                 self._wake.notify()
+
+    def _prefetch_views(self, images) -> None:
+        """Decode and resize a wave of prefetched ``DeviceImage`` views into their slots.
+
+        The same stream, decoder and per-view path as the admission-time decode, one queue item per
+        view, with the wave's JPEGs decoded concurrently: their channel transactions start before any
+        frame is fetched. A decode that raises is recorded in every slot of the wave and fails those
+        requests at admission, as an admission-time decode failure would.
+        """
+        images = [image for image in images if getattr(image, "prefetch", None) is not None]
+        if not images:
+            return
+        try:
+            if self._decoder is None:
+                self._decoder = self._make_decoder()
+            with self._stream_context(self._device_stream), torch.inference_mode():
+                views = self._decoder.decode_many(images)
+        except Exception as exc:  # noqa: BLE001 - these requests fail with it when admitted
+            device = self._decoder.device if self._decoder is not None else None
+            for image in images:
+                image.prefetch.error = exc
+                image.prefetch.device = device
+            return
+        for image, view in zip(images, views):
+            image.prefetch.device = self._decoder.device
+            image.prefetch.view = view
 
     def _queue_device_ready(self) -> bool:
         """Queue the requests whose views are ready for their first stages; fail those whose decoding raised.

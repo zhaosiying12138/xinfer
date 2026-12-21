@@ -9,6 +9,7 @@ camera order; the model's first stage normalizes them on its device (``xinfer.mo
 from __future__ import annotations
 
 import functools
+import json
 import re
 import warnings
 from concurrent.futures import ThreadPoolExecutor
@@ -91,13 +92,14 @@ def source_size(image) -> tuple[int, int]:
     return jpeg_size(image) if isinstance(image, (bytes, bytearray)) else tuple(image.shape[:2])
 
 
-def device_image(image, sizes, resize) -> DeviceImage:
+def device_image(image, sizes, resize, *, prefetch=None) -> DeviceImage:
     """A view as it arrived, for the engine to decode and resize on the device (``image_preprocess_device="gpu"``).
 
     Args:
         image: JPEG bytes, or a uint8 ``[H, W, 3]`` RGB frame.
         sizes: ``(h, w)`` after each step of ``resize``.
         resize: the model's resize recipe, ``(mode, antialias)`` per step.
+        prefetch: optional image queue bound to this processor's engine.
     """
     if isinstance(image, (bytes, bytearray)):
         # Cross-platform (CUDA & Ascend): encoded JPEG bytes are strictly read-only downstream
@@ -108,7 +110,8 @@ def device_image(image, sizes, resize) -> DeviceImage:
             data = torch.frombuffer(image, dtype=torch.uint8)
     else:
         data = torch.from_numpy(np.require(image, requirements=("C", "W")))  # copies a read-only wire frame
-    return DeviceImage(data, tuple(tuple(size) for size in sizes), tuple(resize))
+    value = DeviceImage(data, tuple(tuple(size) for size in sizes), tuple(resize))
+    return value if prefetch is None else prefetch.hand_off(value)
 
 
 def view_inputs(inputs) -> list:
@@ -117,6 +120,17 @@ def view_inputs(inputs) -> list:
     while f"image_{len(views)}" in inputs:
         views.append(inputs[f"image_{len(views)}"])
     return views
+
+
+def device_images_ready(prefetch=None) -> None:
+    """Close the current request's hand-over of views to the engine's device-image thread.
+
+    Call it once, after a request's ``DeviceImage`` values were built with ``device_image``: the
+    engine decodes that request's views as one wave, and this lets it start the wave before the
+    request is admitted. A no-op without this processor's bound engine handle.
+    """
+    if prefetch is not None:
+        prefetch.flush()
 
 
 _QWEN_NUMBER_SPLITS = (

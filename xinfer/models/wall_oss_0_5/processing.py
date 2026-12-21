@@ -24,6 +24,7 @@ from xinfer.models.interface import BucketSpec, PreparedRequest
 from xinfer.models.registry import WALL_OSS_0_5_ID
 from xinfer.models.processing import (
     SegmentTokenizer,
+    _view_pool,
     text_length_range,
     check_image_preprocess_device,
     device_image,
@@ -469,6 +470,7 @@ class WallOSS05InputProcessor:
     """
 
     def __init__(self, checkpoint: str | Path, model_config: WallOSS05Config, config: ProcessingConfig | None = None):
+        self._image_prefetch = None
         checkpoint = Path(checkpoint)
         self.config = processing_config(config)
         self.bucket = self.config.bucket_spec()
@@ -496,6 +498,9 @@ class WallOSS05InputProcessor:
         for key in _DESKTOP_MASKED_DOF:
             if key in slices:
                 self.dof_mask[:, :, slices[key]] = 0.0
+
+    def bind_image_prefetch(self, prefetch) -> None:
+        self._image_prefetch = prefetch
 
     # Normalization: four separate IEEE operations, no clamp.
     def _normalize_actions(self, x: np.ndarray) -> np.ndarray:
@@ -599,11 +604,16 @@ class WallOSS05InputProcessor:
         targets = [model_config.resolution.get(camera.view, -1) for camera in config.cameras]
         if config.image_preprocess_device == "gpu":
             # JPEG bytes go to the device decoder; other encodings are decoded here and resized on the device.
-            originals = [wire_view(views[camera.wire_key]) for camera in config.cameras]
-            originals = [image if isinstance(image, np.ndarray) or is_jpeg(image) else decode_image(image)
-                         for image in originals]
-            shapes = [resize_size(*source_size(image), target, config) for image, target in zip(originals, targets)]
-            images = [device_image(image, (shape,), DEVICE_RESIZE) for image, shape in zip(originals, shapes)]
+            pool = _view_pool()
+            futures = [pool.submit(wire_view, views[camera.wire_key]) for camera in config.cameras]
+            images, shapes = [], []
+            for future, target in zip(futures, targets):
+                image = future.result()
+                if not (isinstance(image, np.ndarray) or is_jpeg(image)):
+                    image = decode_image(image)
+                shape = resize_size(*source_size(image), target, config)
+                images.append(device_image(image, (shape,), DEVICE_RESIZE, prefetch=self._image_prefetch))
+                shapes.append(shape)
         else:
             resized = map_views(lambda item: resize_view(decode_view(views[item[0].wire_key]), item[1], config),
                                 list(zip(config.cameras, targets)))
