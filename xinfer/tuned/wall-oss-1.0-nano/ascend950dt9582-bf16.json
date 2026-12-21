@@ -1,0 +1,19 @@
+{
+  "model": "wall-oss-1.0-nano",
+  "arch": "ascend950dt9582",
+  "quantization": "bf16",
+  "lanes": {
+    "vision": 1,
+    "prefill": 2,
+    "action": 2
+  },
+  "max_batch": {
+    "action": 4
+  },
+  "measured": {
+    "commit": "b352e9409559a74d1dd2d116fda31a22aab495fc",
+    "date": "2026-12-19",
+    "method": "Ascend 950DT CANN 9.2.0, 8 rounds x 80 reqs (20 warmup), CPU image processing and synthetic RTC: 15 robots P50/P95 129.06/164.45 ms, 16 robots saturation 84.49 req/s",
+    "evidence": "docs/performance.md#ascend-950dt"
+  }
+}

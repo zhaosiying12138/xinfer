@@ -3,7 +3,6 @@
 import hashlib
 import importlib.metadata
 import importlib.util
-import shlex
 import sys
 from pathlib import Path
 
@@ -14,35 +13,44 @@ sys.path.insert(0, str(ROOT / "benchmarks"))
 import performance  # noqa: E402
 
 
-def _exported(recipe, name):
-    for line in recipe.read_text(encoding="utf-8").splitlines():
-        fields = shlex.split(line)
-        if len(fields) == 2 and fields[0] == "export":
-            key, _, value = fields[1].partition("=")
-            if key == name:
-                return value
-    raise AssertionError(f"{name} is missing from {recipe}")
-
-
-def _selected_families(module_name):
+def _load_ascend_module(module_name):
     spec = importlib.util.spec_from_file_location(
-        f"_recipe_{module_name}", ROOT / "xinfer/ops/backends/ascend" / f"{module_name}.py")
+        f"_recipe_{module_name}", ROOT / "xinfer/ops/backends/ascend" / f"{module_name}.py"
+    )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return {family for family in module._FAMILIES if module.enabled(family)}
+    return module
 
 
-@pytest.mark.parametrize(("module_name", "variable"), [
-    ("layout_reuse", "XINFER_ASCEND_LAYOUT_REUSE"), ("fused_rmsnorm", "XINFER_ASCEND_FUSED_RMSNORM"),
-])
-def test_explicit_recipe_families_match_the_measured_all_selector(monkeypatch, module_name, variable):
-    def selected(value):
-        monkeypatch.setenv(variable, value)
-        return _selected_families(module_name)
+@pytest.mark.parametrize(
+    ("module_name", "variable", "expected"),
+    [
+        ("layout_reuse", "XINFER_ASCEND_LAYOUT_REUSE",
+         {"contiguous_qkv", "cache_fp32_bias", "fuse_bias_cast", "reuse_query_buffer"}),
+        ("fused_rmsnorm", "XINFER_ASCEND_FUSED_RMSNORM", {"m16", "f32in", "h2048w"}),
+        ("buffered_add_rmsnorm", "XINFER_ASCEND_BUFFERED_ADD_RMSNORM", {"v1280", "p2048"}),
+        ("action_gemm_m16", "XINFER_ASCEND_ACTION_GEMM_M16", {"oproj", "gateup", "down"}),
+        ("finishbf16", "XINFER_FINISHBF16", {"gateup", "zba"}),
+        ("projection_norm_epilogue", "XINFER_ASCEND_PROJECTION_NORM_EPILOGUE",
+         {"normprep", "zbasplit", "vropepack"}),
+        ("fp32_accumulator_epilogue", "XINFER_ASCEND_FP32_ACCUMULATOR_EPILOGUE", {"finish", "vrope"}),
+        ("gdn_layout", "XINFER_ASCEND_GDN_LAYOUT", {"gdrapply", "gdrtailmix"}),
+        ("gdn_vendor", "XINFER_GDNV", {"gdrprep"}),
+        ("square_cast", "XINFER_ASCEND_SQUARE_CAST", {"qksq", "rawsq", "finplain", "quant"}),
+    ],
+)
+def test_default_kernel_families_are_enabled_without_env_overrides(monkeypatch, module_name, variable, expected):
+    monkeypatch.delenv(variable, raising=False)
+    module = _load_ascend_module(module_name)
+    families = getattr(module, "_FAMILIES", None) or getattr(module, "FAMILIES")
+    assert {family for family in families if module.enabled(family)} == expected
 
-    explicit = _exported(ROOT / "examples/ascend/wall_oss_0_5.env", variable)
-    assert explicit != "all"
-    assert selected(explicit) == selected("all")
+
+def test_ascend_recipes_do_not_require_op_backend_or_kernel_env_exports():
+    for recipe in sorted((ROOT / "examples/ascend").glob("*.env")):
+        text = recipe.read_text(encoding="utf-8")
+        assert "ASCEND_OP_BACKENDS" not in text
+        assert "export XINFER_" not in text
 
 
 @pytest.mark.parametrize("available", [False, True])
