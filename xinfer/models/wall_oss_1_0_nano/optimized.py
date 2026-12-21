@@ -100,14 +100,14 @@ class OptimizedAction(nn.Module):
         del self.projections
 
     def forward(self, x, prompt_kv, cos, sin, out):
-        """Euler flow over the action rows; writes ``out`` ``[1, H, D]`` FP32 (inputs as in ``WallOSS10Nano.denoise``).
+        """Euler flow over the action rows; writes ``out`` ``[B, H, D]`` FP32 (inputs as in ``WallOSS10Nano.denoise``).
 
         Args:
             x: The stage inputs.
-            prompt_kv: ``[full-attention layers, 2, 1, kv_heads, P, head_dim]`` BF16.
-            cos: FP32 ``[H, rotary_dim / 2]`` compact cosines of the action positions.
-            sin: FP32 ``[H, rotary_dim / 2]`` compact sines.
-            out: Output ``[1, H, D]`` FP32.
+            prompt_kv: ``[full-attention layers, 2, B, kv_heads, P, head_dim]`` BF16.
+            cos: FP32 ``[H, rotary_dim / 2]`` (B=1) or ``[B, H, rotary_dim / 2]`` (B>=2).
+            sin: FP32 ``[H, rotary_dim / 2]`` (B=1) or ``[B, H, rotary_dim / 2]`` (B>=2).
+            out: Output ``[B, H, D]`` FP32.
         """
         # The cache-attention metadata scope of the WALL-OSS-1.0-Nano action bridge: one open scope per forward
         # lets every flow step's ``gated_kvcache_attention`` call share the dense drop mask the

@@ -114,7 +114,19 @@ class ResolvedConfig:
         """Return the value of setting ``name`` (``KeyError`` if there is none)."""
         return self.settings[name].value
 
-    def engine_config(self, cudagraph_config: CUDAGraphConfig | None = None) -> EngineConfig:
+    def engine_config(
+        self,
+        cudagraph_config: CUDAGraphConfig | None = None,
+        *,
+        scheduler: str = "fifo",
+        scheduler_config: str | None = None,
+        scheduler_profile: str | None = None,
+        default_budget_ms: float = 150.0,
+        schedule_trace_out: str | None = None,
+        scheduler_overrides: Mapping[str, Any] | None = None,
+        model_name: str | None = None,
+        quantization: str = "bf16",
+    ) -> EngineConfig:
         """Build the ``EngineConfig`` for these settings.
 
         Args:
@@ -134,6 +146,13 @@ class ResolvedConfig:
             max_queued_requests=value("max_queued_requests"),
             per_robot_inflight=value("per_robot_inflight"),
             cudagraphs=(cudagraph_config or CUDAGraphConfig()) if value("cudagraphs") else None,
+            scheduler=scheduler,
+            scheduler_config=scheduler_config if scheduler_config is not None else scheduler_profile,
+            default_budget_ms=float(default_budget_ms),
+            schedule_trace_out=schedule_trace_out,
+            scheduler_overrides=scheduler_overrides,
+            model_name=model_name,
+            quantization=quantization,
         )
 
     def rows(self) -> list[dict]:
@@ -243,7 +262,7 @@ def apply_image_preprocess_device(model_options: Mapping[str, Any], platform,
 
 def resolve(model, platform, *, model_name: str, quantization: str | None = None,
             explicit: ExplicitSettings | None = None, cpus: int | None = None,
-            tuned: TunedTable | None | bool = True) -> ResolvedConfig:
+            tuned: TunedTable | None | bool = True, scheduler: str = "fifo") -> ResolvedConfig:
     """Resolve the runtime settings of one engine process for ``model`` on ``platform``.
 
     ``tuned=True`` looks up the bundled table for (model_name, architecture,
@@ -350,12 +369,25 @@ def resolve(model, platform, *, model_name: str, quantization: str | None = None
             out[f"batch_sizes.{stage}"] = Setting([b for b in allowed if b <= limit], source)
         elif allowed == [1]:
             out[f"batch_sizes.{stage}"] = Setting([1], "model:declares B1 only")
+        elif scheduler == "realtime":
+            out[f"batch_sizes.{stage}"] = Setting(allowed, "model:declared sizes (realtime)")
         else:
-            defaults = sorted(set(getattr(capabilities, "default_batch_sizes", {}).get(stage, allowed)) | {1})
-            if not set(defaults).issubset(allowed):
-                raise ConfigError(f"stage {stage} default batch sizes {defaults} exceed supported sizes {allowed}")
-            out[f"batch_sizes.{stage}"] = Setting(defaults, "model:default sizes" if defaults != allowed
-                                                   else "model:declared sizes")
+            model_defaults = getattr(capabilities, "default_batch_sizes", {})
+            if stage in model_defaults:
+                defaults = sorted(set(model_defaults[stage]) | {1})
+                if not set(defaults).issubset(allowed):
+                    raise ConfigError(f"stage {stage} default batch sizes {defaults} exceed supported sizes {allowed}")
+                source_label = "model:default sizes" if defaults != allowed else "model:declared sizes"
+            elif platform.is_npu:
+                # Ascend-only untuned FIFO fallback: without a calibrated tuned table or the
+                # interference-aware realtime scheduler, blind FIFO batching on NPU can regress
+                # single-stream latency (e.g. Wall-OSS-0.5 B>=2), so untuned FIFO defaults to B=1.
+                defaults = [1]
+                source_label = "platform:npu default B1 (fifo)"
+            else:
+                defaults = allowed
+                source_label = "model:declared sizes"
+            out[f"batch_sizes.{stage}"] = Setting(defaults, source_label)
 
     if explicit.cudagraphs is not None:
         if explicit.cudagraphs and not platform.capabilities.cudagraphs:

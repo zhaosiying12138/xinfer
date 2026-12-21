@@ -160,14 +160,13 @@ class WallOSS10Nano(WallXQwen35):
             self.config.max_seq_length - self.config.action_horizon)}
 
     def capabilities(self) -> Capabilities:
-        """One request by default; optimized action batching is selected explicitly."""
+        """Optimized action supports B=1..4; vision/prefill take 1 request; ``config.num_steps`` Euler steps."""
         stage_ops = self.stage_ops
         if self.numerics == "optimized":
             stage_ops = dict(OPTIMIZED_STAGE_OPS, vision=self.vision.stage_ops, prefill=self.prefill_stack.stage_ops)
-        batches = (1, 2, 4) if self.numerics == "optimized" else (1,)
+        batches = (1, 2, 3, 4) if self.numerics == "optimized" else (1,)
         return Capabilities(batch_sizes={"vision": (1,), "prefill": (1,), "action": batches},
-                            num_steps=self.config.num_steps, stage_ops=stage_ops,
-                            default_batch_sizes={"action": (1,)})
+                            num_steps=self.config.num_steps, stage_ops=stage_ops)
 
     def action_outputs(self, batch):
         """``predict_action_norm`` ``[B, H, D]`` FP32, the actions in normalized units."""

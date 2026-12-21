@@ -41,6 +41,7 @@ from xinfer.models.interface import (
     HandoffSpec,
     IOSchema,
     OutputSpec,
+    PreparedRequest,
     Stage,
     StageGraph,
     TensorSpec,
@@ -350,9 +351,9 @@ class WallOSS05(VLAModel, nn.Module):
                                         "mxfp8_gemm_silu_mul", "mxfp8_gemm_residual", "causal_attention")
         return Capabilities(
             # Vision and prefill are written for one request (packed image rows,
-            # per-request prompt length); the reference action stage takes batches of
-            # requests, of equal or (left-padded) different prompt lengths.
-            batch_sizes={"vision": (1,), "prefill": (1,), "action": (1,) if optimized else (1, 2, 4, 8)},
+            # per-request prompt length); both the optimized and reference action stage
+            # support batched dispatches across CUDA and Ascend.
+            batch_sizes={"vision": (1,), "prefill": (1,), "action": (1, 2, 3, 4) if optimized else (1, 2, 4, 8)},
             num_steps=5,
             rtc=True,
             rtc_delay_range=(1, self.config.rtc_max_delay),
@@ -397,6 +398,17 @@ class WallOSS05(VLAModel, nn.Module):
         config = WallOSS05Config.load(checkpoint)
         return (WallOSS05InputProcessor(checkpoint, config, processing), WallOSS05OutputProcessor(config),
                 wire_metadata(config))
+
+    def warmup_requests(self, prepared: PreparedRequest) -> list[PreparedRequest]:
+        """Warm both shorter RTC chunks and ``horizon``-length chunks so runtime RTC traffic hits warmup graphs."""
+        rtc = prepared.tensors.get("rtc_actions")
+        if rtc is not None and rtc.shape[1] < self.horizon:
+            pad_len = self.horizon - rtc.shape[1]
+            padded = torch.cat([rtc, rtc[:, -1:].expand(-1, pad_len, -1)], dim=1).contiguous()
+            tensors = dict(prepared.tensors)
+            tensors["rtc_actions"] = padded
+            return [prepared, PreparedRequest(tensors, dict(prepared.meta))]
+        return [prepared]
 
     def shape_buckets(self):
         from xinfer.models.wall_oss_0_5.processing import processing_config
