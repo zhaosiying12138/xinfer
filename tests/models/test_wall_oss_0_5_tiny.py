@@ -423,3 +423,27 @@ def test_image_preprocess_device_is_validated():
 
     with pytest.raises(ValueError, match="image_preprocess_device"):
         ProcessingConfig(image_preprocess_device="cuda")
+
+
+@pytest.mark.parametrize("numerics", ["optimized", "reference"])
+def test_mxfp8_preset_capabilities_and_three_stage_execution(tiny, numerics):
+    """WALL-OSS-0.5 supports quantization='mxfp8' on vision and prefill while keeping action in BF16."""
+    from xinfer.models.wall_oss_0_5.model import WallOSS05
+    from xinfer.models.wall_oss_0_5.optimized import PREFILL_STAGE_OPS_MXFP8, VISION_STAGE_OPS_MXFP8
+
+    with ops.use_ops(ops.registry.build_table(resolve_platform("cpu"))):
+        model = WallOSS05.from_checkpoint(tiny.root, device="cpu", processing={"prompt_bucket": 0},
+                                          quantization="mxfp8", numerics=numerics)
+    caps = model.capabilities()
+    if numerics == "optimized":
+        assert caps.stage_ops["vision"] == VISION_STAGE_OPS_MXFP8
+        assert caps.stage_ops["prefill"] == PREFILL_STAGE_OPS_MXFP8
+        assert "mxfp8_add_rms_norm_quantize" in caps.stage_ops["vision"]
+        assert "mxfp8_add_rms_norm_quantize" in caps.stage_ops["prefill"]
+    else:
+        assert "mxfp8_gemm" in caps.stage_ops["vision"]
+        assert "mxfp8_gemm_residual" in caps.stage_ops["prefill"]
+    assert all(not name.startswith("mxfp8_") for name in caps.stage_ops["action"])
+    out = Engine(model, resolve_platform("cpu")).run(_request(model))
+    assert out["predict_action"].shape == (1, H, D)
+    assert torch.isfinite(out["predict_action"]).all()
