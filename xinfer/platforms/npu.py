@@ -23,7 +23,10 @@ import torch.nn.functional as F
 from xinfer.platforms.devices import device_module_for
 from xinfer.platforms.images import quantize_image
 
-_aclfast = None
+try:  # Optional Ascend-only C extension: GIL-releasing wrappers for CANN DVPP/ACL host calls.
+    from xinfer.platforms import _aclfast
+except ImportError:  # not built / frontend never imports this module
+    _aclfast = None
 from xinfer.platforms.interface import Platform, PlatformCapabilities
 
 _MEDIA_APIS = (

@@ -75,7 +75,7 @@ license-files = ["LICENSE", "NOTICE"]
 
 [tool.setuptools.package-data]
 xinfer = ["tuned/*/*.json", "ops/backends/cuda/xinfer_kernels.so", "ops/backends/ascend/xinfer_kernels_ascend.so",
-          "_wirefast*.so", "_preparefast*.so",
+          "_wirefast*.so", "_preparefast*.so", "platforms/_aclfast*.so",
           "ops/backends/ascend/src/third_party/tilelang/LICENSE"]
 
 [tool.pytest.ini_options]

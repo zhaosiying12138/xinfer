@@ -27,6 +27,8 @@ htmlcov/
 # Optional host helpers built for the service's Python ABI.
 /xinfer/_*.so
 /xinfer/_*.pyd
+/xinfer/platforms/_*.so
+/xinfer/platforms/_*.pyd
 
 # Local configuration and credentials
 .env
