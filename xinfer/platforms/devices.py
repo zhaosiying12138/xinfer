@@ -10,6 +10,7 @@ return ``None``.
 from __future__ import annotations
 
 from functools import partial
+import inspect
 from types import SimpleNamespace
 
 
@@ -72,3 +73,25 @@ def jpeg_decoder_for(device, *, image_quantize=None):
     from xinfer.platforms.npu import NpuJpegDecoder
 
     return NpuJpegDecoder(device) if image_quantize is None else NpuJpegDecoder(device, quantize=image_quantize)
+
+
+def image_pipeline_for(decoder, resize_image, upload):
+    """A platform's optional decode-wave/graph pipeline, using caller-supplied tensor operations."""
+    if decoder.device.type != "npu":
+        return None
+    if not (hasattr(decoder, "acl") and hasattr(decoder, "quantize")):
+        return None
+    himpi = getattr(decoder.acl, "himpi", None)
+    runtime = getattr(decoder.acl, "rt", None)
+    if not (callable(getattr(himpi, "dvpp_get_image_info", None))
+            and callable(getattr(runtime, "memcpy", None))):
+        return None
+    try:
+        params = inspect.signature(decoder.__call__).parameters
+    except (TypeError, ValueError):
+        return None
+    if "prestarted" not in params:
+        return None
+    from xinfer.platforms.npu_images import NpuImagePipeline
+
+    return NpuImagePipeline(decoder, resize_image, upload)
