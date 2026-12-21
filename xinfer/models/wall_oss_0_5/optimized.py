@@ -23,17 +23,27 @@ from torch import nn
 
 from xinfer.models.layers.basic import ParamGroup
 from xinfer.models.layers.rotary import inverse_frequencies, mrope_cos_sin, vision_rotary_angles
+from xinfer.models.wallx.optimized import _FormatStage
 from xinfer.loader import Source
 from xinfer.ops import active_ops
 
 DTYPE = torch.bfloat16
 FLOW_TIME_SCALE = 0.999
 
+VISION_STAGE_OPS = ("gemm_epilogue", "gemm_glu_epilogue", "gemm_add_rms_norm", "qkv_rope_split", "rms_norm",
+                    "varlen_attention")
+PREFILL_STAGE_OPS = ("gemm_epilogue", "qkv_rope_kvcache", "mlp_add_rms_norm", "rms_norm", "add_rms_norm",
+                     "causal_attention")
+VISION_STAGE_OPS_MXFP8 = ("gemm_epilogue", "add_rms_norm", "varlen_attention", "mxfp8_quantize",
+                          "mxfp8_rmsnorm_quantize", "mxfp8_add_rms_norm_quantize", "mxfp8_qkv_rope_epilogue",
+                          "mxfp8_gemm_epilogue", "mxfp8_gemm_glu_quantize")
+PREFILL_STAGE_OPS_MXFP8 = ("causal_attention", "rope_full", "mxfp8_quantize", "mxfp8_rmsnorm_quantize",
+                           "mxfp8_add_rms_norm_quantize", "mxfp8_gemm_epilogue", "mxfp8_gemm_glu_quantize")
+QUANT_METHODS = ("mxfp8",)
+
 OPTIMIZED_STAGE_OPS = {
-    "vision": ("gemm_epilogue", "gemm_glu_epilogue", "gemm_add_rms_norm", "qkv_rope_split", "rms_norm",
-               "varlen_attention"),
-    "prefill": ("gemm_epilogue", "qkv_rope_kvcache", "mlp_add_rms_norm", "rms_norm", "add_rms_norm",
-                "causal_attention"),
+    "vision": VISION_STAGE_OPS,
+    "prefill": PREFILL_STAGE_OPS,
     "action": ("gemm_epilogue", "gemm_glu_epilogue", "qkv_rope_kvcache", "prefix_kvcache_attention",
                "rms_norm", "add_rms_norm", "flow_velocity_euler", "linear", "silu", "prefetch_weights",
                "join_prefetch"),
@@ -52,16 +62,20 @@ def compact_rope(inv_freq: torch.Tensor, positions: torch.Tensor, section) -> tu
     return tables[0], tables[1]
 
 
-class OptimizedVision(nn.Module):
+class OptimizedVision(_FormatStage):
     """The Qwen2.5-VL ViT and patch merger (BF16 weights, ``[out, in]`` as in the checkpoint).
 
     Args:
         config: ``VisionTowerConfig`` of the checkpoint.
+        quant: None (BF16) or ``"mxfp8"``; ``quantize_weights`` after loading.
     """
 
-    def __init__(self, config):
-        super().__init__()
+    def __init__(self, config, quant: str | None = None):
+        if quant not in (None, *QUANT_METHODS):
+            raise ValueError(f"OptimizedVision: quant must be None or one of {QUANT_METHODS}, got {quant!r}")
+        super().__init__(quant)
         self.config = c = config
+        self.stage_ops = VISION_STAGE_OPS_MXFP8 if self.fmt == "mxfp8" else VISION_STAGE_OPS
         h, i = c.hidden_size, c.mlp_size
         self.patch = ParamGroup(weight=(h, c.in_features))
         self.blocks = nn.ModuleList(ParamGroup(norm1=(h,), qkv_weight=(3 * h, h), qkv_bias=(3 * h,),
@@ -69,13 +83,12 @@ class OptimizedVision(nn.Module):
                                                gate_up_weight=(2 * i, h), gate_up_bias=(2 * i,),
                                                down_weight=(h, i), down_bias=(h,))
                                     for _ in range(c.depth))
-        width = h * c.spatial_merge_size ** 2
+        self.merge_width = width = h * c.spatial_merge_size ** 2
         self.merger = ParamGroup(norm=(h,), fc1_weight=(width, width), fc1_bias=(width,),
                                  fc2_weight=(c.out_hidden_size, width), fc2_bias=(c.out_hidden_size,))
         half = c.head_dim // 2
         self.register_buffer("inv_freq", 1.0 / (c.rope_theta ** (torch.arange(0, half, 2, dtype=torch.float) / half)),
                              persistent=False)
-        self.ops = active_ops()
 
     def forward(self, pixel_values, layout):
         """Image token embeddings (see ``VisionTower.forward``; the same layout and output order).
@@ -96,19 +109,44 @@ class OptimizedVision(nn.Module):
         x = x.reshape(n // unit, unit, -1)[window_index].reshape(n, -1)
         angles = angles.reshape(n // unit, unit, -1)[window_index].reshape(n, -1)
         cos, sin = angles.cos(), angles.sin()
-        normed = ops.rms_norm(x, self.blocks[0].norm1, eps)
+        if self.fmt is None:
+            normed = ops.rms_norm(x, self.blocks[0].norm1, eps)
+            for i, block in enumerate(self.blocks):
+                cu_seqlens = layout["cu_full"] if i in c.fullatt_block_indexes else layout["cu_window"]
+                q, k, v = ops.qkv_rope_split(normed, block.qkv_weight, block.qkv_bias, cos, sin, heads, d,
+                                             qk_order="any")
+                o = ops.varlen_attention(q, k, v, cu_seqlens).reshape(n, -1)
+                x, normed = ops.gemm_add_rms_norm(o, block.proj_weight, x, block.norm2, eps, bias=block.proj_bias)
+                hidden = ops.gemm_glu_epilogue(normed, block.gate_up_weight, bias=block.gate_up_bias)
+                following = self.blocks[i + 1].norm1 if i + 1 < len(self.blocks) else self.merger.norm
+                x, normed = ops.gemm_add_rms_norm(hidden, block.down_weight, x, following, eps, bias=block.down_bias)
+            merged = ops.gemm_epilogue(normed.reshape(-1, self.merge_width), self.merger.fc1_weight,
+                                       self.merger.fc1_bias, activation="gelu")
+            return ops.gemm_epilogue(merged, self.merger.fc2_weight, self.merger.fc2_bias)[layout["reverse_index"]]
+        normed = ops.mxfp8_rmsnorm_quantize(x, self.blocks[0].norm1, eps)
         for i, block in enumerate(self.blocks):
             cu_seqlens = layout["cu_full"] if i in c.fullatt_block_indexes else layout["cu_window"]
-            q, k, v = ops.qkv_rope_split(normed, block.qkv_weight, block.qkv_bias, cos, sin, heads, d,
-                                         qk_order="any")
+            qkv = ops.mxfp8_qkv_rope_epilogue(normed, block.quantized("qkv_weight"), block.qkv_bias,
+                                              cos, sin, heads, d)
+            q, k, v = qkv.view(n, 3, heads, d).unbind(1)
             o = ops.varlen_attention(q, k, v, cu_seqlens).reshape(n, -1)
-            x, normed = ops.gemm_add_rms_norm(o, block.proj_weight, x, block.norm2, eps, bias=block.proj_bias)
-            hidden = ops.gemm_glu_epilogue(normed, block.gate_up_weight, bias=block.gate_up_bias)
-            following = self.blocks[i + 1].norm1 if i + 1 < len(self.blocks) else self.merger.norm
-            x, normed = ops.gemm_add_rms_norm(hidden, block.down_weight, x, following, eps, bias=block.down_bias)
-        merged = ops.gemm_epilogue(normed.reshape(-1, self.merger.fc1_weight.shape[1]), self.merger.fc1_weight,
-                                   self.merger.fc1_bias, activation="gelu")
-        return ops.gemm_epilogue(merged, self.merger.fc2_weight, self.merger.fc2_bias)[layout["reverse_index"]]
+            o_proj = ops.mxfp8_gemm_epilogue(ops.mxfp8_quantize(o), block.quantized("proj_weight"), block.proj_bias)
+            x, normed = ops.mxfp8_add_rms_norm_quantize(o_proj, x, block.norm2, eps)
+            hidden = ops.mxfp8_gemm_glu_quantize(normed, block.quantized("gate_up_weight"), block.gate_up_bias)
+            down_proj = ops.mxfp8_gemm_epilogue(hidden, block.quantized("down_weight"), block.down_bias)
+            if i + 1 < len(self.blocks):
+                x, normed = ops.mxfp8_add_rms_norm_quantize(down_proj, x, self.blocks[i + 1].norm1, eps)
+            else:
+                _, normed = ops.add_rms_norm(down_proj, x, self.merger.norm, eps)
+        merged = self._gemm(normed.reshape(-1, self.merge_width), self.merger, "fc1_weight",
+                            self.merger.fc1_bias, activation="gelu", out_quant=True)
+        return self._gemm(merged, self.merger, "fc2_weight", self.merger.fc2_bias)[layout["reverse_index"]]
+
+    def quantize_weights(self) -> None:
+        """After loading: convert the blocks' and merger's GEMM weights to the stage's format."""
+        for block in self.blocks:
+            block.quantize(self.quant, self.ops, "qkv_weight", "proj_weight", "gate_up_weight", "down_weight")
+        self.merger.quantize(self.quant, self.ops, "fc1_weight", "fc2_weight")
 
 
 def _layer_params(hidden, intermediate, qkv_rows, q_width, down_t=False):
@@ -122,22 +160,25 @@ def _layer_params(hidden, intermediate, qkv_rows, q_width, down_t=False):
     return ParamGroup(**shapes)
 
 
-class OptimizedPrefill(nn.Module):
+class OptimizedPrefill(_FormatStage):
     """Expert 0 over the prompt: every layer's post-RoPE K and V.
 
     Args:
         config: ``WallOSS05Config`` of the checkpoint.
+        quant: None (BF16) or ``"mxfp8"``; ``quantize_weights`` after loading.
     """
 
-    def __init__(self, config):
-        super().__init__()
+    def __init__(self, config, quant: str | None = None):
+        if quant not in (None, *QUANT_METHODS):
+            raise ValueError(f"OptimizedPrefill: quant must be None or one of {QUANT_METHODS}, got {quant!r}")
+        super().__init__(quant)
         self.config = c = config
+        self.stage_ops = PREFILL_STAGE_OPS_MXFP8 if self.fmt == "mxfp8" else PREFILL_STAGE_OPS
         expert = c.experts[0]
         q_width = c.num_attention_heads * c.head_dim
         rows = q_width + 2 * c.num_key_value_heads * c.head_dim
         self.layers = nn.ModuleList(_layer_params(expert.hidden_size, expert.intermediate_size, rows, q_width)
                                     for _ in range(c.num_hidden_layers))
-        self.ops = active_ops()
 
     def forward(self, h, cos, sin, prompt_kv):
         """Run expert 0 and write ``prompt_kv`` ``[layers, 2, 1, kv_heads, P, head_dim]``.
@@ -151,12 +192,32 @@ class OptimizedPrefill(nn.Module):
         c, ops = self.config, self.ops
         heads, kv_heads, d, eps = c.num_attention_heads, c.num_key_value_heads, c.head_dim, c.rms_norm_eps
         p = h.shape[1]
-        normed = ops.rms_norm(h, self.layers[0].input_norm, eps)
         last = len(self.layers) - 1
+        if self.fmt is not None:
+            normed = ops.mxfp8_rmsnorm_quantize(h.view(p, -1), self.layers[0].input_norm, eps)
+            cos_r, sin_r = cos[None], sin[None]
+            for i, layer in enumerate(self.layers):
+                keys, values = prompt_kv[i, 0, 0], prompt_kv[i, 1, 0]  # [KV, P, D]
+                qkv = self._gemm(normed, layer, "qkv", layer.qkv_bias)
+                q, k, v = qkv.split((heads * d, kv_heads * d, kv_heads * d), dim=-1)
+                q, k = ops.rope_full(q.view(1, p, heads, d), k.view(1, p, kv_heads, d), cos_r, sin_r, d)
+                keys.copy_(k[0].transpose(0, 1))
+                values.copy_(v.view(p, kv_heads, d).transpose(0, 1))
+                if i == last:
+                    return
+                o = ops.causal_attention(q, k, v.view(1, p, kv_heads, d))
+                o_proj = self._gemm(o.reshape(p, -1), layer, "o")
+                h, normed = ops.mxfp8_add_rms_norm_quantize(o_proj.view(1, p, -1), h, layer.post_norm, eps)
+                hidden = ops.mxfp8_gemm_glu_quantize(normed, layer.quantized("gate_up"))
+                down_proj = self._gemm(hidden, layer, "down")
+                h, normed = ops.mxfp8_add_rms_norm_quantize(down_proj.view(1, p, -1), h,
+                                                            self.layers[i + 1].input_norm, eps)
+            return
+        normed = ops.rms_norm(h, self.layers[0].input_norm, eps)
         for i, layer in enumerate(self.layers):
             keys, values = prompt_kv[i, 0, 0], prompt_kv[i, 1, 0]  # [KV, P, D]
-            q = ops.qkv_rope_kvcache(normed.view(p, -1), layer.qkv, layer.qkv_bias, cos, sin, keys, values, 0, heads,
-                                     kv_heads, d)
+            q = ops.qkv_rope_kvcache(normed.view(p, -1), layer.qkv, layer.qkv_bias, cos, sin,
+                                     keys, values, 0, heads, kv_heads, d)
             if i == last:
                 return
             o = ops.causal_attention(q.view(1, p, heads, d), keys.transpose(0, 1)[None], values.transpose(0, 1)[None])
@@ -164,6 +225,11 @@ class OptimizedPrefill(nn.Module):
                                          layer.post_norm, eps)
             h, normed = ops.mlp_add_rms_norm(normed.view(p, -1), layer.gate_up, layer.down, h,
                                              self.layers[i + 1].input_norm, eps)
+
+    def quantize_weights(self) -> None:
+        """After loading: convert every GEMM weight in the prefill layers to the stage's format."""
+        for layer in self.layers:
+            layer.quantize(self.quant, self.ops, "qkv", "o", "gate_up", "down")
 
 
 class OptimizedAction(nn.Module):

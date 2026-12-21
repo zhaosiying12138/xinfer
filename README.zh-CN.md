@@ -77,7 +77,7 @@ finally:
 | 模型 | 模型 ID | 精度 | 实时分块（real-time chunking） | 指南 |
 |---|---|---|---|---|
 | WALL-OSS-1.0-Nano | `wall-oss-1.0-nano` | BF16；视觉和预填充可选 MXFP8 或 NVFP4，动作阶段保留 BF16 | 支持 | [安装与输入](docs/models/wall_oss_1_0_nano.zh-CN.md) |
-| WALL-OSS-0.5 | `wall-oss-0.5` | BF16 | 支持 | [安装与输入](docs/models/wall_oss_0_5.zh-CN.md) |
+| WALL-OSS-0.5 | `wall-oss-0.5` | BF16；视觉和预填充可选 MXFP8，动作阶段保留 BF16 | 支持 | [安装与输入](docs/models/wall_oss_0_5.zh-CN.md) |
 
 WALL-OSS-0.5 需要使用[内部 checkpoint 布局](docs/models/wall_oss_0_5.zh-CN.md#环境要求)。
 
@@ -154,6 +154,15 @@ WALL-OSS-0.5 需要使用[内部 checkpoint 布局](docs/models/wall_oss_0_5.zh-
       <td>5</td>
       <td>113 / 132 ms</td>
       <td>30.7 req/s</td>
+    </tr>
+    <tr>
+      <td>WALL-OSS-0.5</td>
+      <td>视觉和预填充 MXFP8</td>
+      <td>昇腾 950DT</td>
+      <td>30.1 ms</td>
+      <td>7</td>
+      <td>95 / 111 ms</td>
+      <td>42.9 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-1.0-Nano</td>

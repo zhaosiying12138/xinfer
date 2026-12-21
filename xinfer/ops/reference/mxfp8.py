@@ -35,7 +35,7 @@ import torch
 
 from xinfer.ops.layout.mxfp8 import BLOCK, SHARED_BLOCK, rope_table_cos_sin, scale_elements, scale_offsets
 from xinfer.ops.reference.gemm import ACTIVATIONS, qkv_rope_epilogue as bf16_qkv_rope_epilogue
-from xinfer.ops.reference.norm import layer_norm_cast, zero_centered_rms_norm
+from xinfer.ops.reference.norm import layer_norm_cast, rms_norm, zero_centered_rms_norm
 
 E4M3_MAX = 448.0
 
@@ -334,6 +334,16 @@ def zero_centered_rms_norm_quantize(x: torch.Tensor, weight: torch.Tensor,
     return quantize(zero_centered_rms_norm(x.reshape(-1, x.shape[-1]), weight, eps).to(torch.bfloat16))
 
 
+def add_rms_norm_quantize(x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float):
+    """``s = residual + x`` in FP32; the RMSNorm of the FP32 ``s``, rounded to BF16, then quantized.
+
+    Returns:
+        ``(bf16(s), (q [M, K], scales))``, ``s`` in the shape of ``x``.
+    """
+    s = residual.float() + x.float()
+    return s.to(x.dtype), quantize(rms_norm(s.reshape(-1, x.shape[-1]), weight, eps).to(torch.bfloat16))
+
+
 def add_zero_centered_rms_norm_quantize(x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float):
     """``s = residual + x`` in FP32; the zero-centered RMSNorm of the FP32 ``s``, rounded to BF16, then quantized.
 
@@ -379,17 +389,20 @@ def gemm_epilogue(x, weight, bias=None, *, activation: str | None = None, residu
     return (y.to(torch.bfloat16).float() + residual.float()).to(torch.bfloat16)
 
 
-def gemm_glu_quantize(x, weight) -> tuple[torch.Tensor, torch.Tensor]:
-    """MXFP8 (1x128) of ``silu(x̂·Ŵ_gateᵀ) · (x̂·Ŵ_upᵀ)`` computed in FP32 (the CUDA backend's ``gemm_glu``).
+def gemm_glu_quantize(x, weight, bias: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    """MXFP8 (1x128) of ``silu(g) · u`` with ``[g | u] = x̂·Ŵᵀ + bias`` computed in FP32.
 
     Args:
         x: ``(q [M, K], scales)``.
         weight: ``(q [2N, K], scales)``, the gate rows then the up rows.
+        bias: optional ``[2N]`` bias.
 
     Returns:
         ``(q [M, N], scales)``.
     """
     y = dequantize(*x) @ dequantize(*weight).T
+    if bias is not None:
+        y = y + bias.float()
     n = y.shape[1] // 2
     return quantize_values(torch.nn.functional.silu(y[:, :n]) * y[:, n:])
 

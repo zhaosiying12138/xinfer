@@ -215,6 +215,21 @@ def mxfp8_layer_norm_quantize(x, weight, bias, eps):
     return layernorm(x.reshape(-1, x.shape[-1]), weight, bias, eps, quantize=True)
 
 
+@register("mxfp8_rmsnorm_quantize", backend="cuda", **NATIVE)
+def mxfp8_rmsnorm_quantize(x, weight, eps, *, share_scale_128=True):
+    if not share_scale_128:
+        raise ValueError("mxfp8_rmsnorm_quantize: CUDA kernel produces 1x128 shared scales")
+    return rmsnorm(x.reshape(-1, x.shape[-1]), weight, eps, zero_centered=False, quantize=True)
+
+
+@register("mxfp8_add_rms_norm_quantize", backend="cuda", **NATIVE)
+def mxfp8_add_rms_norm_quantize(x, residual, weight, eps):
+    k = x.shape[-1]
+    summed, quantized = add_rmsnorm(residual.reshape(-1, k), x.reshape(-1, k), weight, eps,
+                                    zero_centered=False, quantize=True)
+    return summed.view(x.shape), quantized
+
+
 @register("mxfp8_zero_centered_rms_norm_quantize", backend="cuda", **NATIVE)
 def mxfp8_zero_centered_rms_norm_quantize(x, weight, eps):
     return rmsnorm(x.reshape(-1, x.shape[-1]), weight, eps, zero_centered=True, quantize=True)

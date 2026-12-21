@@ -176,10 +176,10 @@ def mxfp8_gemm_epilogue(x, weight, bias=None, *, activation=None, residual=None,
     return OpCost(cost.flops, cost.read_bytes, m * n + scale_elements(m, n), "mxfp8") if out_quant else cost
 
 
-def mxfp8_gemm_glu_quantize(x, weight) -> OpCost:
+def mxfp8_gemm_glu_quantize(x, weight, bias=None) -> OpCost:
     """Count both gate and up products and write one quantized output pair of half the width."""
     m, n = x[0].shape[0], weight[0].shape[0] // 2
-    cost = _gemm("mxfp8", *x, *weight, None, x[0].shape[1], n)
+    cost = _gemm("mxfp8", *x, *weight, bias, x[0].shape[1], n)
     return OpCost(cost.flops, cost.read_bytes, m * n + scale_elements(m, n), "mxfp8")
 
 

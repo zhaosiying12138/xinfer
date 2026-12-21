@@ -116,7 +116,8 @@ def test_add_rms_norm_is_the_rounded_sum_and_its_norm():
     assert torch.equal(total, residual + x) and torch.equal(normed, reference.rms_norm(residual + x, w, 1e-6))
 
 
-MXFP8 = ("mxfp8_quantize", "mxfp8_layer_norm_quantize", "mxfp8_zero_centered_rms_norm_quantize",
+MXFP8 = ("mxfp8_quantize", "mxfp8_layer_norm_quantize", "mxfp8_rmsnorm_quantize",
+         "mxfp8_add_rms_norm_quantize", "mxfp8_zero_centered_rms_norm_quantize",
          "mxfp8_add_zero_centered_rms_norm_quantize", "mxfp8_gemm_epilogue", "mxfp8_gemm_glu_quantize",
          "mxfp8_qkv_rope_epilogue")
 FUSED = ("gemm_epilogue", "gemm_split", "gemm_glu_epilogue", "qkv_rope_epilogue", "qkv_rope_split",

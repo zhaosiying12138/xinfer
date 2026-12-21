@@ -160,7 +160,7 @@ RTX 5090（驱动 595.91.07，功率上限 575 W，运行结束时 SM 时钟 290
 
 - optimized 组合使用 prompt 桶时的预热覆盖。
 - optimized 组合的 action 阶段组批请求（其 action 阶段每次派发一个请求）。
-- MXFP8 和 NVFP4。
+- NVFP4。
 - JPEG 编码视角图像的处理一致性：抓包中保存的是原始数组。压测会解码 JPEG 视角图像，但不做一致性检查。
 - `image_preprocess_device="gpu"` 在离线检查之外的表现：闭环行为。
 - Thor（SM110）。
@@ -168,8 +168,11 @@ RTX 5090（驱动 595.91.07，功率上限 575 W，运行结束时 SM 时钟 290
 
 ## 昇腾 950DT
 
-在昇腾 950DT（`ascend950dt9582`，CANN 9.3.0、PyTorch 2.10.0、TorchNPU 与 `xinfer_kernels_ascend.so`）上使用 [wall_oss_0_5.env](../../examples/ascend/wall_oss_0_5.env) 测得。闭环容量测试采用 CPU 图像预处理，每档 8 轮、每台机器人 80 次请求（剔除前 20 次）。
+在昇腾 950DT（`ascend950dt9582`，CANN 9.3.0、PyTorch 2.10.0、TorchNPU 与 `xinfer_kernels_ascend.so`）上使用 [wall_oss_0_5.env](../../examples/ascend/wall_oss_0_5.env) 和 [wall_oss_0_5_mxfp8.env](../../examples/ascend/wall_oss_0_5_mxfp8.env) 测得。闭环容量测试采用 CPU 图像预处理，每档 8 轮、每台机器人 80 次请求（剔除前 20 次）。
 
 | 计算组合 | 视觉 | 预填充 | 动作 | 阶段合计 | DVPP P50 | CPU P50 | 容量（台） | 服务端 P50 / P95 | 峰值吞吐 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | BF16 | 13.17 ms | 15.66 ms | 7.33 ms | 36.17 ms | 40.0 ms | 41.6 ms | 5 | 113.3 / 131.5 ms | 30.7 req/s |
+| MXFP8（视觉、预填充） | 8.07 ms | 10.50 ms | 7.31 ms | 25.89 ms | 30.1 ms | 31.4 ms | 7 | 95.4 / 110.5 ms | 42.9 req/s |
+
+在对照 MXFP8 参考组合的精度门禁上，MXFP8 的相对 L2 差异为 0.120–0.124，`all_deterministic=True`，预热后零图捕获。

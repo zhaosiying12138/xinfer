@@ -336,8 +336,8 @@ def mxfp8_gemm_epilogue(x, weight, bias=None, *, activation=None, residual=None,
 
 
 @register("mxfp8_gemm_glu_quantize", backend="ascend", deterministic=False, **_mxfp8.MXFP8)
-def mxfp8_gemm_glu_quantize(x, weight):
-    return _mxfp8.gemm_glu_quantize(x, weight)
+def mxfp8_gemm_glu_quantize(x, weight, bias=None):
+    return _mxfp8.gemm_glu_quantize(x, weight, bias)
 
 
 @register("mxfp8_qkv_rope_epilogue", backend="ascend", deterministic=False, **_mxfp8.MXFP8)

@@ -110,5 +110,5 @@ XINFER_ASCEND_KERNELS=0 pytest -q tests/ascend
 运行[精度门禁](precision.zh-CN.md)和[基准测试](benchmark.zh-CN.md)，记录源码和动态库
 身份、计算组合、算子选择、图像路径、checkpoint 身份与图计数。加速器 trace 和实验保留在推理包之外。
 测量请求延迟和机器人容量时关闭 profiler。通过 `benchmarks/performance.py --device npu:0` 选择 NPU；
-图像设置放入原有的 `--model-options`（未显式传入时，`benchmarks/performance.py` 在 `npu` 上默认向 `request_latency.py` 传入 `"image_preprocess_device":"cpu"`，而 `$ASCEND_MODEL_OPTIONS` 传入 `"gpu"` 以启用 DVPP）。WALL-OSS-1.0-Nano 的 MXFP8 配方请加载 [wall_oss_1_0_nano_mxfp8.env](../examples/ascend/wall_oss_1_0_nano_mxfp8.env)。单独比较算子后端或 eager 执行时，使用 `Policy` 或
+图像设置放入原有的 `--model-options`（未显式传入时，`benchmarks/performance.py` 在 `npu` 上默认向 `request_latency.py` 传入 `"image_preprocess_device":"cpu"`，而 `$ASCEND_MODEL_OPTIONS` 传入 `"gpu"` 以启用 DVPP）。MXFP8 配方请加载 [wall_oss_0_5_mxfp8.env](../examples/ascend/wall_oss_0_5_mxfp8.env) 或 [wall_oss_1_0_nano_mxfp8.env](../examples/ascend/wall_oss_1_0_nano_mxfp8.env)。单独比较算子后端或 eager 执行时，使用 `Policy` 或
 `xinfer-serve` 的现有选项。

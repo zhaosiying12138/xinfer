@@ -67,6 +67,15 @@
       <td>30.7 req/s</td>
     </tr>
     <tr>
+      <td>WALL-OSS-0.5</td>
+      <td>视觉和预填充 MXFP8</td>
+      <td>昇腾 950DT</td>
+      <td>30.1 ms</td>
+      <td>7</td>
+      <td>95 / 111 ms</td>
+      <td>42.9 req/s</td>
+    </tr>
+    <tr>
       <td>WALL-OSS-1.0-Nano</td>
       <td>BF16</td>
       <td>Jetson AGX Thor</td>
@@ -98,4 +107,4 @@ BF16 并发数据来自 11 月 13 日的测试，使用 SM120 算子版本 `7336
 
 ## 昇腾 950DT
 
-数据基于昇腾 950DT（`ascend950dt9582`，CANN 9.3.0、PyTorch 2.10.0、TorchNPU 与 `xinfer_kernels_ascend.so`）使用 [examples/ascend/](../examples/ascend/) 配方测得。表中单请求 P50 采用 NPU DVPP 图像解码与缩放（`image_preprocess_device="gpu"`）；使用 CPU 图像预处理时，WALL-OSS-1.0-Nano 单请求 P50 为 36.0 ms（BF16）和 33.2 ms（MXFP8），WALL-OSS-0.5 为 41.6 ms（BF16）。闭环并发压测使用 CPU 图像预处理和带 RTC 的合成观测，每档运行 8 轮、每台机器人每轮 80 次请求（剔除前 20 次）。构建与设备设置见[昇腾指南](ascend950dt.zh-CN.md)。
+数据基于昇腾 950DT（`ascend950dt9582`，CANN 9.3.0、PyTorch 2.10.0、TorchNPU 与 `xinfer_kernels_ascend.so`）使用 [examples/ascend/](../examples/ascend/) 配方测得。表中单请求 P50 采用 NPU DVPP 图像解码与缩放（`image_preprocess_device="gpu"`）；使用 CPU 图像预处理时，WALL-OSS-1.0-Nano 单请求 P50 为 36.0 ms（BF16）和 33.2 ms（MXFP8），WALL-OSS-0.5 为 41.6 ms（BF16）和 31.4 ms（MXFP8）。闭环并发压测使用 CPU 图像预处理和带 RTC 的合成观测，每档运行 8 轮、每台机器人每轮 80 次请求（剔除前 20 次）。构建与设备设置见[昇腾指南](ascend950dt.zh-CN.md)。

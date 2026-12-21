@@ -543,8 +543,8 @@ def mxfp8_gemm_epilogue(x, weight, bias=None, *, activation=None, residual=None,
 
 
 @register("mxfp8_gemm_glu_quantize", backend="cuda", **NATIVE)
-def mxfp8_gemm_glu_quantize(x, weight):
-    return gemm_glu(x, weight, activation="silu", quantize=True)
+def mxfp8_gemm_glu_quantize(x, weight, bias=None):
+    return gemm_glu(x, weight, bias, activation="silu", quantize=True)
 
 
 @register("mxfp8_qkv_rope_epilogue", backend="cuda", **NATIVE)

@@ -280,6 +280,12 @@ def test_gemm_family_norms_quantize_the_bf16_norm():
     assert torch.equal(summed, s32.bfloat16())
     expected = mxfp8.quantize(reference.zero_centered_rms_norm(s32, weight, 1e-6).bfloat16().reshape(10, 256))
     assert torch.equal(q.view(torch.uint8), expected[0].view(torch.uint8)) and torch.equal(s, expected[1])
+    summed_std, (q_std, s_std) = mxfp8.add_rms_norm_quantize(x, residual, weight, 1e-6)
+    assert torch.equal(summed_std, s32.bfloat16())
+    expected_std = mxfp8.quantize(reference.rms_norm(s32.reshape(10, 256), weight, 1e-6).bfloat16())
+    assert torch.equal(q_std.view(torch.uint8), expected_std[0].view(torch.uint8))
+    assert torch.equal(s_std, expected_std[1])
+    assert ops.registry.spec("mxfp8_add_rms_norm_quantize").reference is mxfp8.add_rms_norm_quantize
 
 
 @pytest.mark.gpu

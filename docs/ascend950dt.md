@@ -116,5 +116,5 @@ Run the [precision gate](precision.md) and [benchmarks](benchmark.md), recording
 composition, operator selection, image path, checkpoint identity and graph counters. Keep accelerator traces
 and experiments outside the inference package. Measure request latency and robot capacity without a profiler.
 Select the NPU with `benchmarks/performance.py --device npu:0`; put image settings in its existing
-`--model-options` (when omitted, `benchmarks/performance.py` defaults `request_latency.py` to `"image_preprocess_device":"cpu"` on `npu`, whereas `$ASCEND_MODEL_OPTIONS` passes `"gpu"` for DVPP). For WALL-OSS-1.0-Nano MXFP8 serving, source [wall_oss_1_0_nano_mxfp8.env](../examples/ascend/wall_oss_1_0_nano_mxfp8.env). For isolated backend or eager comparisons, use the existing options of `Policy` or
+`--model-options` (when omitted, `benchmarks/performance.py` defaults `request_latency.py` to `"image_preprocess_device":"cpu"` on `npu`, whereas `$ASCEND_MODEL_OPTIONS` passes `"gpu"` for DVPP). For MXFP8 recipes, source [wall_oss_0_5_mxfp8.env](../examples/ascend/wall_oss_0_5_mxfp8.env) or [wall_oss_1_0_nano_mxfp8.env](../examples/ascend/wall_oss_1_0_nano_mxfp8.env). For isolated backend or eager comparisons, use the existing options of `Policy` or
 `xinfer-serve`.

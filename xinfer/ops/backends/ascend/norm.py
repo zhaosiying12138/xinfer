@@ -303,3 +303,13 @@ def mxfp8_zero_centered_rms_norm_quantize(x, weight, eps):
 @register("mxfp8_add_zero_centered_rms_norm_quantize", backend="ascend", **_mxfp8.MXFP8)
 def mxfp8_add_zero_centered_rms_norm_quantize(x, residual, weight, eps):
     return _mxfp8.rmsnorm_quantize(x, weight, eps, residual=residual, zero_centered=True)
+
+
+@register("mxfp8_rmsnorm_quantize", backend="ascend", **_mxfp8.MXFP8)
+def mxfp8_rmsnorm_quantize(x, weight, eps, *, share_scale_128=True):
+    return _mxfp8.rmsnorm_quantize(x, weight, eps)
+
+
+@register("mxfp8_add_rms_norm_quantize", backend="ascend", **_mxfp8.MXFP8)
+def mxfp8_add_rms_norm_quantize(x, residual, weight, eps):
+    return _mxfp8.rmsnorm_quantize(x, weight, eps, residual=residual)
