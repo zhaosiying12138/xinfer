@@ -49,6 +49,22 @@ _MXFP8_VERSION = None if not _HAS_MXFP8 else f"torch_npu {torch_npu.__version__}
 def _pack_swizzle(mx_scale: torch.Tensor, rows: int, k: int) -> torch.Tensor:
     """Pack CANN ``[M, ceil(K / 64), 2]`` uint8 E8M0 scales into ``SWIZZLE_32_4_4``."""
     blocks = k // BLOCK
+    if (
+        blocks % 4 == 0
+        and mx_scale.is_contiguous()
+        and mx_scale.ndim == 3
+        and mx_scale.shape[0] == rows
+        and mx_scale.shape[1] * 2 == blocks
+        and mx_scale.shape[2] == 2
+    ):
+        swizzled = torch.empty(scale_elements(rows, k), dtype=torch.uint8, device=mx_scale.device)
+        if _native.launch_kernel(
+            "pack_swizzle_32_4_4_u32",
+            (swizzled.view(torch.uint32), mx_scale.view(-1).view(torch.uint32)),
+            (rows, blocks // 4),
+        ):
+            swizzled._ascend_mx_info = (mx_scale, rows, k, swizzled.data_ptr())
+            return swizzled
     padded_rows = (rows + 127) // 128 * 128
     padded_blocks = (blocks + 3) // 4 * 4
     mx_2d = mx_scale.view(rows, mx_scale.shape[1] * 2)[:, :blocks]

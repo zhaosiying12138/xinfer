@@ -126,6 +126,21 @@ xinfer_aot_module(gdn_layout gdn.gdn_layout_kernels gdrapply_bf16 gdrtailmix_bf1
 xinfer_aot_module(conv_gemm gdn.conv_gemm dconv4_c6144)
 xinfer_aot_module(square_cast elem.square_cast_kernels qksq_c6144 rawsq_r128 quant_u8)
 
+set(_ELEM_ASC_SOURCE "${PROJECT_SOURCE_DIR}/elem/pack_swizzle_32_4_4.asc")
+set(_ELEM_ASC_OBJECT "${CMAKE_BINARY_DIR}/elem_asc/pack_swizzle_32_4_4.o")
+add_custom_command(OUTPUT "${_ELEM_ASC_OBJECT}"
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/elem_asc"
+  COMMAND ${CMAKE_COMMAND} -E env
+    "BISHENG_HOME=${XINFER_BISHENG_HOME}"
+    "ASCEND_HOME_PATH=${XINFER_BISHENG_HOME}"
+    "ASCEND_TOOLKIT_HOME=${XINFER_BISHENG_HOME}"
+    "${XINFER_BISHENG_HOME}/bin/bisheng" -O2 -fPIC -std=c++20
+    -mllvm -cce-aicore-dcpreload-args=false
+    "--npu-arch=${XINFER_SOC_COMPILE_TARGET_${XINFER_ASCEND_SOC}}"
+    "-I${_TL_INCLUDE}" -Wl,--no-mmap-output-file -c "${_ELEM_ASC_SOURCE}" -o "${_ELEM_ASC_OBJECT}"
+  DEPENDS "${_ELEM_ASC_SOURCE}" ${_TL_HEADERS}
+  VERBATIM)
+
 set(_AA_KERNELS aa_v_720_1280_128_224 aa_h_720_1280_128_224 aa_v_480_640_160_224 aa_h_480_640_160_224)
 set(_AA_OBJECTS "")
 foreach(_k IN LISTS _AA_KERNELS)
@@ -182,9 +197,11 @@ set(KERNEL_${_SOC_UC}_SOURCES
   gdn/aot_glue.cc
   denoise/aot_glue.cc
   elem/aot_glue.cc
+  elem/pack_swizzle_glue.cc
   resample/aot_glue.cc
   ${_AOT_OBJECTS}
   ${_AA_OBJECTS}
+  ${_ELEM_ASC_OBJECT}
 )
 
 set(_SOC_COMPILABLE "")
