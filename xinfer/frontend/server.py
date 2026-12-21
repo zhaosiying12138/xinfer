@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import heapq
 import itertools
 import json
 import os
@@ -34,6 +35,63 @@ class EngineError(RuntimeError):
     def __init__(self, status: str, message: str):
         super().__init__(message)
         self.status = status
+
+
+def _complete_async_future(fut: asyncio.Future, res: Any, exc: BaseException | None) -> None:
+    if fut.done():
+        return
+    if exc is not None:
+        fut.set_exception(exc)
+    else:
+        fut.set_result(res)
+
+
+class _PriorityExecutor:
+    """Thread pool ordering pending tasks by ``(priority_tier, deadline_s, seq)`` for EDF ingress."""
+
+    def __init__(self, max_workers: int, thread_name_prefix: str = "xinfer-prepare"):
+        self._cv = threading.Condition()
+        self._heap: list[tuple[int, float, int, Any, tuple[Any, ...], Any, asyncio.AbstractEventLoop]] = []
+        self._seq = itertools.count()
+        self._closed = False
+        self._threads = [
+            threading.Thread(target=self._worker, name=f"{thread_name_prefix}-{i}", daemon=True)
+            for i in range(max(1, int(max_workers)))
+        ]
+        for thread in self._threads:
+            thread.start()
+
+    def _worker(self) -> None:
+        while True:
+            with self._cv:
+                while not self._heap and not self._closed:
+                    self._cv.wait()
+                if self._closed and not self._heap:
+                    return
+                _, _, _, fn, args, fut, loop = heapq.heappop(self._heap)
+            try:
+                res = fn(*args)
+            except BaseException as exc:  # noqa: BLE001
+                loop.call_soon_threadsafe(_complete_async_future, fut, None, exc)
+            else:
+                loop.call_soon_threadsafe(_complete_async_future, fut, res, None)
+
+    def submit_priority(
+        self, loop: asyncio.AbstractEventLoop, priority_tier: int, deadline_s: float, fn, *args
+    ) -> asyncio.Future:
+        fut = loop.create_future()
+        with self._cv:
+            if self._closed:
+                fut.set_exception(RuntimeError("executor shut down"))
+                return fut
+            heapq.heappush(self._heap, (int(priority_tier), float(deadline_s), next(self._seq), fn, args, fut, loop))
+            self._cv.notify()
+        return fut
+
+    def shutdown(self) -> None:
+        with self._cv:
+            self._closed = True
+            self._cv.notify_all()
 
 
 def run_frontend(index: int, pipe, options: dict) -> None:
@@ -60,7 +118,8 @@ def run_frontend(index: int, pipe, options: dict) -> None:
             ``request_timeout`` (seconds the engine may take for a request before it is answered ``timeout``; 0:
             no limit).
     """
-    os.environ["CUDA_VISIBLE_DEVICES"] = ""  # frontends never touch the GPU
+    os.environ["CUDA_VISIBLE_DEVICES"] = ""  # frontends never touch accelerators
+    os.environ["ASCEND_RT_VISIBLE_DEVICES"] = ""
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # until the event loop runs; unwind to unlink the buffers
     for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMBA_NUM_THREADS"):
         os.environ.setdefault(key, "1")
@@ -78,6 +137,11 @@ def run_frontend(index: int, pipe, options: dict) -> None:
             warm_finish(outputs, warm_prepare(request))
     prepare, finish, metadata = model_cls.build_processors(options["checkpoint"], **options.get("model_options", {}))
     ring = ShmRing(f"{options['shm_prefix']}-f{index}", options["buffers"], options["buffer_bytes"])
+    if str(options.get("scheduler", "fifo")).lower() != "fifo":
+        import gc
+
+        gc.collect()
+        gc.freeze()
     try:
         asyncio.run(_serve(index, pipe, options, prepare, finish, metadata, ring))
     finally:
@@ -123,7 +187,14 @@ async def _serve(index, pipe, options, prepare, finish, metadata, ring) -> None:
     request_ids = itertools.count()
     connections = itertools.count()
     send_lock = threading.Lock()
-    worker = ThreadPoolExecutor(max_workers=options["workers"], thread_name_prefix=f"xinfer-prepare-{index}")
+    rt_mode = str(options.get("scheduler", "fifo")).lower() != "fifo"
+    default_budget_ms = float(options.get("default_budget_ms", 150.0))
+    if rt_mode:
+        prio_worker = _PriorityExecutor(max_workers=options["workers"], thread_name_prefix=f"xinfer-prepare-{index}")
+        worker = None
+    else:
+        prio_worker = None
+        worker = ThreadPoolExecutor(max_workers=options["workers"], thread_name_prefix=f"xinfer-prepare-{index}")
 
     def answered(request_id, status, payload):
         future = pending.pop(request_id, None)
@@ -175,15 +246,22 @@ async def _serve(index, pipe, options, prepare, finish, metadata, ring) -> None:
         """
         connection = (index, next(connections))
         prepare_connection = connect(prepare)
+        conn_robots: set[Any] = {connection}
         if recorded is not None:
             recorded.connections.inc()
         try:
-            await _answer(websocket, connection, prepare_connection)
+            await _answer(websocket, connection, prepare_connection, conn_robots)
         finally:
             if recorded is not None:
                 recorded.connections.dec()
+            if rt_mode:
+                disc_at = time.perf_counter()
+                with send_lock:
+                    for rk in conn_robots:
+                        with contextlib.suppress(BrokenPipeError, OSError):
+                            pipe.send(("disconnect", 0, rk, None, {"disconnected_at": disc_at}))
 
-    async def _answer(websocket, connection, prepare_connection):
+    async def _answer(websocket, connection, prepare_connection, conn_robots):
         """Send the metadata frame, then answer the connection's requests until it closes (``handler``)."""
         nonlocal answering
         await websocket.send(hello)
@@ -198,7 +276,15 @@ async def _serve(index, pipe, options, prepare, finish, metadata, ring) -> None:
             try:
                 observation = unpackb(message)
                 robot_id = observation.get("robot_id")  # else the connection is the robot
-                prepared = await loop.run_in_executor(worker, prepare_connection, observation)
+                budget_ms = observation.get("response_budget_ms")
+                eff_budget_ms = float(default_budget_ms if budget_ms is None else budget_ms)
+                req_deadline_s = received_at + eff_budget_ms / 1000.0
+                if prio_worker is not None:
+                    prepared = await prio_worker.submit_priority(
+                        loop, 1, req_deadline_s, prepare_connection, observation
+                    )
+                else:
+                    prepared = await loop.run_in_executor(worker, prepare_connection, observation)
                 prepared_at = time.perf_counter()
                 status = INTERNAL_ERROR
                 buffer = await ring.acquire()
@@ -207,8 +293,19 @@ async def _serve(index, pipe, options, prepare, finish, metadata, ring) -> None:
                     raise RuntimeError("prepared request does not fit a shared-memory buffer")
                 request_id = next(request_ids)
                 future = loop.create_future()
+                robot_key = connection if robot_id is None else str(robot_id)
+                conn_robots.add(robot_key)
+                if rt_mode:
+                    meta = {"received_at": received_at}
+                    if budget_ms is not None:
+                        meta["budget_ms"] = float(budget_ms)
+                    msg = ("request", request_id, robot_key, packed, meta)
+                elif budget_ms is not None:
+                    msg = ("request", request_id, robot_key, packed, {"budget_ms": float(budget_ms)})
+                else:
+                    msg = ("request", request_id, robot_key, packed)
                 with send_lock:
-                    pipe.send(("request", request_id, connection if robot_id is None else str(robot_id), packed))
+                    pipe.send(msg)
                 # The receiver schedules replies on this loop. Transfer the lease before yielding to it.
                 pending[request_id] = future
 
@@ -224,7 +321,10 @@ async def _serve(index, pipe, options, prepare, finish, metadata, ring) -> None:
                 except asyncio.TimeoutError:
                     raise EngineError(TIMEOUT, f"not finished within {options['request_timeout']:g} s") from None
                 engine_done_at = time.perf_counter()
-                response = await loop.run_in_executor(worker, finish, outputs, prepared)
+                if prio_worker is not None:
+                    response = await prio_worker.submit_priority(loop, 0, req_deadline_s, finish, outputs, prepared)
+                else:
+                    response = await loop.run_in_executor(worker, finish, outputs, prepared)
                 finished_at = time.perf_counter()
                 response["status"] = OK
                 response["server_timing"] = dict(
@@ -282,6 +382,8 @@ async def _serve(index, pipe, options, prepare, finish, metadata, ring) -> None:
     while (answering or pending) and receiver.is_alive():  # the receiver stops when xinfer-serve has exited
         await asyncio.sleep(0.01)
     await asyncio.gather(*(connection.close(1001) for connection in server.connections))  # going away
+    if prio_worker is not None:
+        prio_worker.shutdown()
 
 
 def _resolve(future: asyncio.Future, status: str, payload: Any) -> None:
