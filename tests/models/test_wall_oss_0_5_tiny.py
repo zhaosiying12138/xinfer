@@ -423,3 +423,14 @@ def test_image_preprocess_device_is_validated():
 
     with pytest.raises(ValueError, match="image_preprocess_device"):
         ProcessingConfig(image_preprocess_device="cuda")
+
+
+@pytest.mark.parametrize("prev_rows", [5, 17])
+def test_rtc_actions_prefix_pads_to_fixed_horizon(tmp_path, monkeypatch, prev_rows):
+    prepare, = _processors(tmp_path, monkeypatch, dict(noise_seed=1, image_preprocess_device="gpu"))
+    views = {c.wire_key: np.zeros((56, 56, 3), dtype=np.uint8) for c in prepare.config.cameras}
+    chunks = np.arange(prev_rows * 14, dtype=np.float32).reshape(prev_rows, 14) * 0.01
+    obs = dict(_observation(views), use_rtc=True, inference_delay=3, prev_action_chunk=chunks)
+    rtc = prepare(obs).tensors["rtc_actions"]
+    t = min(prev_rows - 1, H)
+    assert rtc.shape == (1, H, D) and torch.equal(rtc[:, t:], rtc[:, t - 1 : t].expand(-1, H - t, -1))
