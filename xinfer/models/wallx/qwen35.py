@@ -23,6 +23,7 @@ from xinfer.models.interface import HandoffSpec, OutputSpec, Stage, StageGraph, 
 from xinfer.models.processing import view_inputs
 from xinfer.models.wallx.optimized import QUANT_METHODS, OptimizedPrefill, OptimizedVision
 from xinfer.models.wallx.processing import pad_prompt, pixel_lookup_table
+from xinfer.models.wallx.rope_cache import RopeTableCache, resolve_compact_rope
 from xinfer.ops import active_ops, use_ops
 
 DTYPE = torch.bfloat16
@@ -102,6 +103,9 @@ class WallXQwen35(VLAModel, nn.Module):
         HandoffSpec("prefill", "action", {"prompt_kv": TensorSpec(batch_axis=2)}),
     )
     pad_prompt = staticmethod(pad_prompt)
+    rope_inputs: ClassVar[dict[str, tuple[str, str]]] = {
+        "position_ids": ("rope_cos", "rope_sin"),
+    }
     stage_ops = {
         "vision": ("layer_norm", "linear", "rotary_embedding", "varlen_attention", "gelu_tanh", "gelu"),
         "prefill": ("linear", "rms_norm", "causal_conv1d", "chunk_gated_delta_rule", "gated_rms_norm",
@@ -265,6 +269,25 @@ class WallXQwen35(VLAModel, nn.Module):
                       pos_weight=x["vision_pos_weight"], cu_seqlens=x["vision_cu_seqlens"])
         batch.out["image_embeds"].copy_(self.vision(self.image_pack(views), layout, DTYPE))
 
+    def derive_stage_inputs(self, cpu_tensors, dev_inputs):
+        """Pre-derive and cache compact M-RoPE rotary tables on the upload stream before graph replay."""
+        if self.numerics != "optimized":
+            return None
+        cache = getattr(self, "_rope_cache", None)
+        if cache is None:
+            cache = self._rope_cache = RopeTableCache()
+        return cache.derive_inputs(
+            self.rope_inputs, self.inv_freq, self.geometry, cpu_tensors, dev_inputs, text_rope_tables
+        )
+
+    def compact_rope(
+        self, x, positions_key: str, *, length: int | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return compact FP32 ``(cos, sin)`` ``[B, L, rotary_dim // 2]`` from pre-derived inputs or build them."""
+        return resolve_compact_rope(
+            x, self.rope_inputs, positions_key, self.inv_freq, self.geometry, text_rope_tables, length=length
+        )
+
     def prefill(self, batch):
         """Prefill stage: the prompt stream over the prompt; writes the K/V of every full-attention layer.
 
@@ -286,14 +309,13 @@ class WallXQwen35(VLAModel, nn.Module):
         p = int(x["prompt_len"])
         h = self.embed_tokens[x["input_ids"][:, :p]]
         h[0, x["image_token_index"]] = x["image_embeds"].to(h.dtype)
-        cos, sin = text_rope_tables(self.inv_freq, x["position_ids"][:, :, :p], g.mrope_section)
         kv = batch.out["prompt_kv"]
         keep = prompt_keep_mask(x["prompt_valid"], p, dtype=h.dtype)
         if self.numerics == "optimized":
-            half = g.rotary_dim // 2
-            self.prefill_stack(h, cos[:, :, 0, :half].contiguous(), sin[:, :, 0, :half].contiguous(), kv,
-                               keep.reshape(-1).to(torch.float32))
+            cos, sin = self.compact_rope(x, "position_ids", length=p)
+            self.prefill_stack(h, cos, sin, kv, keep.reshape(-1).to(torch.float32))
             return
+        cos, sin = text_rope_tables(self.inv_freq, x["position_ids"][:, :, :p], g.mrope_section)
         full = g.full_attention_layers
         for i, layer in enumerate(self.prefill_layers[:full[-1] + 1]):
             h, k, v = layer(h, cos, sin, keep, kv_only=i == full[-1])

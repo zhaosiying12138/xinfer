@@ -348,3 +348,13 @@ def test_prefill_with_as_many_tokens_as_kv_heads():
         model(h, cos, sin, cache, torch.ones(2))
     assert torch.equal(cache[0, 0], k.transpose(1, 2))
     assert torch.equal(cache[0, 1], v.transpose(1, 2))
+
+
+def test_derive_stage_inputs_caches_mrope_tables_outside_stage_graphs(tiny_optimized):
+    cpu_in = _inputs(tiny_optimized)
+    dev_in = dict(cpu_in)
+    derived1 = tiny_optimized.derive_stage_inputs(cpu_in, dev_in)
+    assert set(derived1) == {"rope_cos", "rope_sin", "action_rope_cos", "action_rope_sin"}
+    derived2 = tiny_optimized.derive_stage_inputs(cpu_in, dev_in)
+    assert derived1["rope_cos"].data_ptr() == derived2["rope_cos"].data_ptr()
+    assert derived1["action_rope_cos"].data_ptr() == derived2["action_rope_cos"].data_ptr()

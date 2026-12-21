@@ -596,6 +596,12 @@ class VLAModel:
         """
         return [prepared]
 
+    def derive_stage_inputs(
+        self, cpu_tensors: Mapping[str, Any], device_inputs: Mapping[str, Any]
+    ) -> Mapping[str, Any] | None:
+        """Optionally derive cached device tensors from CPU and uploaded inputs at admission."""
+        return None
+
     def pad(self, prepared: PreparedRequest, dimension: str, width: int) -> PreparedRequest:
         """Resize one declared dimension for warmup, preserving model-specific masks and positions.
 

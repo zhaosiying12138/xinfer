@@ -86,6 +86,10 @@ class WallOSS10Nano(WallXQwen35):
     action expert: ``FlowHead``, the action stage with RTC and the processing.
     """
 
+    rope_inputs = {
+        **WallXQwen35.rope_inputs,
+        "action_positions": ("action_rope_cos", "action_rope_sin"),
+    }
     config_class = WallOSS10NanoConfig
 
     @classmethod
@@ -194,10 +198,8 @@ class WallOSS10Nano(WallXQwen35):
         x, c, m = batch.inputs, self.config, self.config.model
         kv = x["prompt_kv"]
         if self.numerics == "optimized":
-            cos, sin = text_rope_tables(self.inv_freq, x["action_positions"], m.mrope_section)
-            half = m.rotary_dim // 2
-            self.action(x, kv, cos[0, :, 0, :half].contiguous(), sin[0, :, 0, :half].contiguous(),
-                        batch.out["predict_action_norm"])
+            cos, sin = self.compact_rope(x, "action_positions")
+            self.action(x, kv, cos[0], sin[0], batch.out["predict_action_norm"])
             return
         noise, dof = x["noise"].to(torch.float32), x["dof_mask"].to(torch.float32)
         times = torch.linspace(0.0, 1.0, c.num_steps + 1, device=noise.device, dtype=torch.float32)
