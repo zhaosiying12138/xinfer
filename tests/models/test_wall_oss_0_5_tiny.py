@@ -256,11 +256,11 @@ def test_injected_noise_is_deterministic(composition):
     assert torch.equal(a, b)
 
 
-def test_the_optimized_composition_is_the_default_and_takes_one_request_per_action_batch(tiny_optimized):
+def test_the_optimized_composition_is_the_default_and_supports_action_batching(tiny_optimized):
     from xinfer.models.wall_oss_0_5.optimized import OPTIMIZED_STAGE_OPS
 
     assert tiny_optimized.numerics == "optimized"
-    assert tiny_optimized.capabilities().batch_sizes["action"] == (1,)
+    assert tiny_optimized.capabilities().batch_sizes["action"] == (1, 2, 3, 4)
     assert tiny_optimized.capabilities().stage_ops == OPTIMIZED_STAGE_OPS
 
 
@@ -273,6 +273,24 @@ def test_optimized_composition_tracks_the_reference(tiny, tiny_optimized, delay,
     b = Engine(tiny_optimized, platform).run(request)["predict_action"]
     assert torch.isfinite(b).all()
     assert float((a - b).norm() / a.norm()) < 0.05
+
+
+def test_optimized_action_batched_matches_single(tiny_optimized):
+    from xinfer.engine.batching import merge
+
+    with torch.inference_mode():
+        views, refs = [], []
+        for seed in (11, 29):
+            x = dict(_request(tiny_optimized, delay=3, rtc_rows=15, seed=seed).tensors)
+            x.update(run_stage(tiny_optimized, "vision", x, "cpu"))
+            x.update(run_stage(tiny_optimized, "prefill", x, "cpu"))
+            refs.append(run_stage(tiny_optimized, "action", x, "cpu")["predict_action"])
+            views.append(x)
+        axes = {k: tiny_optimized.batch_axes.get(k, 2 if k == "prompt_kv" else 0)
+                for k in views[0] if torch.is_tensor(views[0][k])}
+        bat = run_stage(tiny_optimized, "action", merge(views, axes, {}), "cpu", batch_size=2)["predict_action"]
+    assert float((bat[:1] - refs[0]).abs().max()) < 5e-3
+    assert float((bat[1:2] - refs[1]).abs().max()) < 5e-3
 
 
 def test_pad_prompt_keeps_the_valid_tokens_and_the_action_tokens(tiny):

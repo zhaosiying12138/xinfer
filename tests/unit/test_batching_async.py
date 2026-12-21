@@ -115,3 +115,25 @@ def test_ragged_lengths_leave_issuer_free_while_producer_is_pending():
         expected[i, -n:] = i + 1
     assert torch.equal(packed.cpu(), expected)
     del churn
+
+
+def test_merged_inputs_copy_into_matches_getitem():
+    """MergedInputs.copy_into and peek_meta match standard eager merging for ragged and regular tensors."""
+    views = [
+        {"x": torch.tensor([[1.0, 2.0]]), "kv": torch.full((1, 2, 3), 1.0), "flag": True},
+        {"x": torch.tensor([[3.0, 4.0]]), "kv": torch.full((1, 4, 3), 2.0), "flag": True},
+    ]
+    merged = merge(views, {"x": 0}, {"kv": (0, 1)}, reads={"x", "kv", "kv_lengths", "flag"})
+    assert merged.peek_meta("x") == (True, ((2, 2), torch.float32))
+    assert merged.peek_meta("kv") == (True, ((2, 4, 3), torch.float32))
+    assert merged.peek_meta("kv_lengths") == (True, ((2,), torch.int32))
+    assert merged.peek_meta("flag") == (False, True)
+    dst_x = torch.empty((2, 2), dtype=torch.float32)
+    dst_kv = torch.empty((2, 4, 3), dtype=torch.float32)
+    dst_len = torch.empty((2,), dtype=torch.int32)
+    merged.copy_into("x", dst_x)
+    merged.copy_into("kv", dst_kv)
+    merged.copy_into("kv_lengths", dst_len)
+    assert torch.equal(dst_x, merged["x"])
+    assert torch.equal(dst_kv, merged["kv"])
+    assert torch.equal(dst_len, merged["kv_lengths"])
