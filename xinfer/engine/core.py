@@ -42,6 +42,7 @@ from typing import Any
 import torch
 
 from xinfer.engine import batching
+from xinfer.engine.admission_upload import UploadBatcher
 from xinfer.engine.device_images import DeviceImageDecoder
 from xinfer.engine.executor import Lane, _to_device, allocate_outputs
 from xinfer.engine.cudagraph import CUDAGraphConfig, LaneCUDAGraphs, _ReadTracker, capture_batch_sizes, warmup_requests
@@ -53,6 +54,27 @@ from xinfer.platforms.devices import device_module_for
 from xinfer.platforms.interface import Platform
 
 logger = logging.getLogger(__name__)
+
+# A failed final synchronize must not let Python destruction return uncertain buffers to an
+# allocator. A successful shutdown retry releases this keepalive; otherwise process exit owns it.
+_FAILED_ENGINES = set()
+
+
+class _CompletionFence:
+    """A recorded event, or an explicitly unknown completion that never releases its storage."""
+
+    def __init__(self, engine, event=None):
+        self.engine, self.event = engine, event
+
+    def query(self):
+        if self.event is None:
+            return False
+        try:
+            return self.event.query()
+        except Exception as exc:  # no evidence that queued device work stopped reading
+            self.event = None
+            self.engine._fail_device(exc)
+            return False
 
 
 @dataclass(frozen=True)
@@ -125,7 +147,7 @@ class _Request:
     """
 
     __slots__ = ("id", "robot", "prepared", "future", "handle", "inputs", "inputs_ready", "events", "outputs",
-                 "dispatched", "submitted_at", "admitted_at", "ready_at", "timing")
+                 "dispatched", "submitted_at", "admitted_at", "ready_at", "timing", "upload_slab")
 
     def __init__(self, request_id, robot, prepared, future):
         self.id, self.robot, self.prepared, self.future = request_id, robot, prepared, future
@@ -137,6 +159,7 @@ class _Request:
         self.admitted_at = None
         self.ready_at = None
         self.timing: dict[str, tuple] = {}
+        self.upload_slab = None  # pinned upload source held until this request completes
 
 
 def _timing_event(lane):
@@ -261,6 +284,11 @@ class Engine:
         # Cross-platform (CUDA & Ascend): pre-derive cached stage inputs (e.g. M-RoPE rotary tables)
         # on the upload stream outside captured CUDA/NPU stage graphs; skipped only on pure CPU.
         self._derive_stage_inputs = self._device_module is not None
+        # Ascend-only admission policies: NPU ACL H2D launch latency and VDEC channel setup benefit
+        # from single-slab batched uploads and prefetched wave image decode, whereas CUDA keeps its
+        # direct per-tensor async H2D and nvJPEG stream ordering untouched.
+        self._upload_batcher = (UploadBatcher(platform.device, slots=config.max_running_requests)
+                                if platform.is_npu else None)
 
         self.slots = SlotPool(config.max_running_requests)
         self._queues = {stage: deque() for stage in self.order}
@@ -271,6 +299,8 @@ class Engine:
         self._completions: queue.Queue = queue.Queue()
         self._request_ids = itertools.count()
         self._stopping = False
+        self._device_error = None
+        self._uncertain_keepalive = []
         self.stats = Counter()
         # Called on the completer thread with each completed request's RequestStats (xinfer.observability.stats), or
         # None; xinfer-serve sets it after the warmup to record its metrics.
@@ -287,6 +317,7 @@ class Engine:
         self._device_requests: queue.Queue = queue.Queue()
         self._device_ready: list = []
         self._device_inflight = 0
+        self.image_prefetch = None
         self._device_thread = threading.Thread(target=self._device_images_loop, name="xinfer-device-images",
                                                daemon=True)
         if start:
@@ -322,7 +353,9 @@ class Engine:
         """
         future: Future = Future()
         with self._lock:
-            if self._stopping:
+            if self._device_error is not None:
+                future.set_exception(self._device_error)
+            elif self._stopping:
                 future.set_exception(AdmitError("stopped"))
             elif robot is not None and self._inflight[robot] >= self.config.per_robot_inflight:
                 future.set_exception(AdmitError("per_robot_limit"))
@@ -401,7 +434,9 @@ class Engine:
         done = _CaptureImageGraphs()
         self._device_requests.put(done)
         if not done.done.wait(timeout=300):
-            raise TimeoutError("device image graph capture did not finish within 300 s")
+            error = TimeoutError("device image graph capture did not finish within 300 s")
+            self._fail_device(error)
+            raise error
 
     def cudagraph_stats(self) -> dict:
         """Per-stage CUDA graph counters, summed over the stage's lanes (read without locking: a snapshot).
@@ -433,6 +468,8 @@ class Engine:
 
         Meant for a supervisor polling a started engine; after ``shutdown`` the threads are stopped too.
         """
+        if self._device_error is not None:
+            return f"device completion failed: {self._device_error}"
         for thread in (self._engine_thread, self._completer, self._device_thread):
             if not thread.is_alive():
                 return f"{thread.name} thread stopped"
@@ -459,6 +496,8 @@ class Engine:
         with self._lock:
             self._stopping = True
             self._wake.notify()
+        if self.image_prefetch is not None:
+            self.image_prefetch.close()
         if self._engine_thread.is_alive():
             self._engine_thread.join()
         if self._completer.is_alive():
@@ -467,18 +506,34 @@ class Engine:
         if self._device_thread.is_alive():
             self._device_requests.put(None)
             self._device_thread.join()
+        try:
+            if self._device_module is not None:
+                with self._device_module.device(self.platform.device):
+                    self._device_module.synchronize()
+            if self._decoder is not None:
+                # The image worker deferred teardown after a device failure. It has stopped, and
+                # device synchronization now makes serialized cleanup safe.
+                close = getattr(self._decoder, "close", None)
+                if callable(close):
+                    close()
+                self._decoder = None
+        except Exception:
+            _FAILED_ENGINES.add(self)
+            raise
+        _FAILED_ENGINES.discard(self)
         for lanes in self.lanes.values():
             for lane in lanes:
                 lane.cudagraphs = None
+        self._uncertain_keepalive.clear()
+        self.slots = SlotPool(self.config.max_running_requests)
+        self._upload_batcher = None
         if self.platform.is_cuda:
-            torch.cuda.synchronize()
             import gc
 
             gc.collect()
             torch.cuda.empty_cache()
         elif self.platform.is_npu:
             with self._device_module.device(self.platform.device):
-                self._device_module.synchronize()
                 self._device_module.empty_cache()
 
     # ------------------------------------------------------------- engine loop
@@ -522,11 +577,18 @@ class Engine:
         Returns:
             True if a request was admitted or a batch was dispatched.
         """
+        if self._device_error is not None:
+            self._queue_device_ready()
+            return self._fail_pending_device_requests()
+        if self._upload_batcher is not None:
+            self._upload_batcher.poll()  # reclaim the slabs whose release event completed
         progressed = self._admit_requests()
         progressed = self._queue_device_ready() or progressed
         for stage in reversed(self.order):  # downstream first drains the pipeline
             stage_queue = self._queues[stage]
             while stage_queue:
+                if self._device_error is not None:
+                    return True
                 lane = self._free_lane(stage)
                 if lane is None:
                     break
@@ -535,6 +597,27 @@ class Engine:
                     self._execute_stage_batch(stage, lane, batch)
                     progressed = True
         return progressed
+
+    def _fail_device(self, error):
+        """Stop submissions after device completion became unknown; no locks are acquired here.
+
+        Event queries may call this while the admission or slot lock is held. The engine's
+        existing poll loop observes the failure and resolves queued requests without launching them.
+        """
+        if self._device_error is None:
+            self._device_error = error
+        self._stopping = True
+
+    def _fail_pending_device_requests(self):
+        with self._lock:
+            pending = list(self._waiting)
+            self._waiting.clear()
+        for requests in self._queues.values():
+            pending.extend(requests)
+            requests.clear()
+        for request in {request.id: request for request in pending}.values():
+            self._fail_request(request, self._device_error, after=_CompletionFence(self))
+        return bool(pending)
 
     def _admit_requests(self) -> bool:
         """Admit waiting requests in FIFO order while slots are free (engine thread).
@@ -553,7 +636,7 @@ class Engine:
         admitted = False
         while True:
             with self._lock:
-                if not self._waiting:
+                if self._device_error is not None or not self._waiting:
                     return admitted
                 request = self._waiting[0]
                 if request.future.cancelled():
@@ -564,12 +647,16 @@ class Engine:
                     request.handle = self.slots.allocate()
                 except PoolExhausted:
                     return admitted
+                if self._device_error is not None:
+                    self.slots.release(request.handle)
+                    request.handle = None
+                    return admitted
                 self._waiting.popleft()
             request.admitted_at = time.perf_counter()
             self._admitted[request.id] = request.admitted_at
             stream = self._upload
-            stream_context = self._device_module.stream(stream) if stream is not None else contextlib.nullcontext()
             admitted = True
+            stream_context = self._stream_context(stream)
             try:
                 with stream_context, span("admit", request=request.id, robot=request.robot):
                     request.inputs = self._upload_prepared(request)
@@ -577,7 +664,7 @@ class Engine:
                         request.inputs_ready = self._device_module.Event(enable_timing=self.stats_sink is not None)
                         request.inputs_ready.record(stream)
             except Exception as exc:  # noqa: BLE001 - only this request fails
-                self._fail_request(request, exc)
+                self._fail_request(request, exc, after=self._upload_fence(stream, request))
                 continue
             if any(isinstance(value, DeviceImage) for value in request.inputs.values()):
                 self._device_inflight += 1
@@ -585,10 +672,37 @@ class Engine:
             else:
                 self._queue_for_first_stages(request)
 
+    def _upload_fence(self, stream, request):
+        """An event recorded at the upload stream's tail, or None: fences in-flight copies of a failed admission.
+
+        A failed request's pinned upload slab may still be read by its asynchronous copy.
+        If an event cannot be recorded, retain that source instead of returning it to the ring.
+        """
+        if stream is None or self._device_module is None:
+            return None
+        try:
+            event = self._device_module.Event()
+            event.record(stream)
+            return event
+        except Exception as exc:  # noqa: BLE001 - the device is in an error state; the request still fails
+            logger.exception("could not fence the admission uploads of a failed request")
+            if request.upload_slab is not None:
+                self._upload_batcher.retire(request.upload_slab)
+                request.upload_slab = None
+            self._fail_device(exc)
+            return _CompletionFence(self)
+
     def _upload_prepared(self, request: _Request) -> dict:
-        """Upload a prepared request's tensors and optionally derive cached stage inputs."""
-        inputs = {name: _to_device(value, self.platform.device)
-                  for name, value in request.prepared.tensors.items()}
+        """The request's tensors on the device, plus optional model-derived stage inputs.
+
+        After the plain upload the model's optional
+        ``derive_stage_inputs`` hook may add request-derived tensors (the rope
+        tables) to the inputs dict; the stage graphs then treat them as
+        ordinary static-view-refreshed inputs instead of capturing their
+        per-request rebuild chain.
+        """
+        inputs = self._upload_prepared_base(request)
+        # Preserve the uploaded tensors behind the admission fence if the hook fails.
         request.inputs = inputs
         if self._derive_stage_inputs:
             hook = getattr(self.model, "derive_stage_inputs", None)
@@ -598,12 +712,43 @@ class Engine:
                     inputs.update(extra)
         return inputs
 
+    def _upload_prepared_base(self, request: _Request) -> dict:
+        """The request's tensors on the device, with batched uploads where supported.
+
+        The batcher packs every CPU tensor of ``prepared.tensors`` into one pinned slab and issues a single
+        stream-ordered host-to-device copy, returning byte-identical device views (bitwise equal to the per-tensor
+        uploads). Non-viewable inputs, an oversized set or an exhausted ring use the per-tensor ``_to_device``
+        loop. An error after enqueue propagates without reusing uncertain host bytes. The request holds its ring
+        slot until it finishes (``_finish_request``), fencing the async copy's reads of the host slab.
+        """
+        tensors = request.prepared.tensors
+        batcher = self._upload_batcher
+        if batcher is not None:
+            names = [name for name, value in tensors.items()
+                     if torch.is_tensor(value) and value.device.type == "cpu"]
+            if names:
+                packed = batcher.upload(tensors, names)
+                if packed is not None:
+                    inputs, slot = packed
+                    request.upload_slab = slot
+                    merged = dict(tensors)
+                    merged.update(inputs)
+                    self.stats["upload_batched"] += 1
+                    return merged
+                self.stats["upload_batch_declined"] += 1
+        return {name: _to_device(value, self.platform.device) for name, value in tensors.items()}
+
     def _queue_for_first_stages(self, request: _Request) -> None:
         """Append ``request`` to the queue of every stage without dependencies (engine thread)."""
         request.ready_at = time.perf_counter()
         for stage in self.order:
             if not self.stages[stage].depends_on:
                 self._queues[stage].append(request)
+
+    def _stream_context(self, stream):
+        if stream is not None and callable(getattr(self._device_module, "stream", None)):
+            return self._device_module.stream(stream)
+        return contextlib.nullcontext()
 
     def _make_decoder(self):
         kwargs = {}
@@ -614,6 +759,7 @@ class Engine:
         accepts_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
         for name, value in (
             ("image_resize", self._image_resize),
+            ("prefetch", self.image_prefetch),
             ("image_quantize", self._image_quantize),
         ):
             if value is not None and (accepts_kw or name in params):
@@ -621,20 +767,20 @@ class Engine:
         return DeviceImageDecoder(self.platform.device, **kwargs)
 
     def _device_images_loop(self) -> None:
-        """Device-image thread body: turn each handed-over request's ``DeviceImage`` values into views, in admission
-        order.
-
-        The ``DeviceImageDecoder`` is created on first use. If initialization raises, the request fails and the next
-        one tries again. The work runs on the thread's stream after the request's upload, and an event recorded
-        after it becomes the request's ``inputs_ready`` event, which the lanes wait for on the device. The result,
-        or the exception it raised, goes to ``_device_ready`` and the
-        engine thread is woken. The views are held by the request until it finishes, after its final stage, so no
-        stage reads freed memory. ``None`` closes the decoder on its owning thread and ends the loop.
-        """
+        """Device-image thread body: turn each handed-over request's ``DeviceImage`` values into views."""
         self._bind_device()
         stream = self._device_stream
         while True:
             request = self._device_requests.get()
+            if self._device_error is not None:
+                if isinstance(request, _CaptureImageGraphs):
+                    request.done.set()
+                    continue
+                if request is not None:
+                    with self._wake:
+                        self._device_ready.append((request, request.inputs, _CompletionFence(self), self._device_error))
+                        self._wake.notify()
+                    continue
             if isinstance(request, _CaptureImageGraphs):
                 try:
                     if self._decoder is not None:
@@ -649,18 +795,23 @@ class Engine:
                 continue
             if request is None:
                 if self._decoder is not None:
+                    if self._device_error is not None:
+                        return
                     try:
-                        self._decoder.close()
-                    except Exception:  # noqa: BLE001 - shutdown still joins this worker
+                        close = getattr(self._decoder, "close", None)
+                        if callable(close):
+                            close()
+                    except Exception as exc:
                         logger.exception("could not release the device image decoder")
-                    finally:
+                        self._fail_device(exc)
+                    else:
                         self._decoder = None
                 return
             inputs = error = event = None
             try:
                 if self._decoder is None:
                     self._decoder = self._make_decoder()
-                context = self._device_module.stream(stream) if stream is not None else contextlib.nullcontext()
+                context = self._stream_context(stream)
                 with context, torch.inference_mode():
                     if stream is not None and request.inputs_ready is not None:
                         stream.wait_event(request.inputs_ready)
@@ -673,9 +824,8 @@ class Engine:
                     event.record(stream)
                 except Exception as exc:  # noqa: BLE001 - report a device error, keep the worker alive
                     logger.exception("could not record the device images' completion")
-                    event = None
-                    if self.platform.is_npu and error is None:
-                        error = exc
+                    self._fail_device(exc)
+                    event, error = _CompletionFence(self), exc
             with self._lock:
                 self._device_ready.append((request, inputs, event, error))
                 self._wake.notify()
@@ -694,7 +844,11 @@ class Engine:
             ready, self._device_ready = self._device_ready, []
         for request, inputs, event, error in ready:
             self._device_inflight -= 1
+            if self._device_error is not None:
+                event, error = _CompletionFence(self), self._device_error
             if error is not None:
+                if inputs is not None:
+                    request.inputs = inputs
                 self._fail_request(request, error, after=event)
                 continue
             request.inputs, request.inputs_ready = inputs, event
@@ -707,7 +861,12 @@ class Engine:
         A lane is free when it has no dispatch event or its event has completed (polled with ``query()``).
         """
         for lane in self.lanes[stage]:
-            if lane.event is None or lane.event.query():
+            try:
+                done = lane.event is None or lane.event.query()
+            except Exception as exc:
+                self._fail_device(exc)
+                return None
+            if done:
                 lane.event = None
                 return lane
         return None
@@ -869,6 +1028,8 @@ class Engine:
         batch_size = len(batch)
         final = stage in self.final_stages
         timed = self.stats_sink is not None
+        inputs = out = stage_batch = None
+        hosts = []
         try:
             with lane.use_stream(), torch.inference_mode(), span(
                     self._span_names[stage], batch_size=batch_size, lane=lane.index,
@@ -897,7 +1058,7 @@ class Engine:
                     ended = _timing_event(lane)
                     ended_at = time.perf_counter()
                 if final:
-                    hosts, event = self._copy_to_host(stage, lane, out, batch_size)
+                    _, event = self._copy_to_host(stage, lane, out, batch_size, hosts=hosts)
                 else:  # copy out of the lane's buffers before its next dispatch
                     for i, request in enumerate(batch):
                         request.outputs[stage] = {name: self._row(stage, name, out[name], i, batch_size).clone()
@@ -910,9 +1071,13 @@ class Engine:
                     if lane.copy_stream is not None:
                         lane.stream.wait_stream(lane.copy_stream)
                     after = lane.event = lane.record()
-                except Exception:  # noqa: BLE001 - the device is in an error state; nothing more runs on it
+                except Exception as completion_error:  # completion is unknown; do not reuse its lane or buffers
                     logger.exception("could not record the failed dispatch's completion")
+                    self._fail_device(completion_error)
+                    after = lane.event = _CompletionFence(self)
             for request in batch:
+                if request.handle is not None and after is not None:
+                    self.slots.tensors(request.handle)["failed_stage"] = (inputs, out, stage_batch, hosts)
                 self._fail_request(request, exc, after=after)
             raise
         lane.event = event
@@ -940,7 +1105,7 @@ class Engine:
         """
         return tensor if batch_size == 1 else tensor.narrow(self._batch_axis(stage, name), i, 1)
 
-    def _copy_to_host(self, stage, lane, out, batch_size):
+    def _copy_to_host(self, stage, lane, out, batch_size, *, hosts=None):
         """Copy a final dispatch's rows to the host.
 
         On CUDA the copies run on the lane's ``copy_stream`` after the lane's work. A pinned buffer records an event
@@ -952,23 +1117,28 @@ class Engine:
             lane: the lane that ran the dispatch.
             out: the dispatch's outputs ``{name: tensor}``.
             batch_size: number of requests in the batch.
+            hosts: caller-owned list that retains buffers even if a copy or event recording fails.
 
         Returns:
             ``(hosts, event)``: one ``{name: CPU tensor}`` per row, valid once ``event`` completes (None on the CPU).
         """
+        hosts = [] if hosts is None else hosts
         if lane.copy_stream is None:
-            return [self._to_host(stage, out, i, batch_size) for i in range(batch_size)], lane.record()
+            for i in range(batch_size):
+                self._to_host(stage, out, i, batch_size, hosts=hosts)
+            return hosts, lane.record()
         ready = lane.record()
-        with self._device_module.stream(lane.copy_stream):
+        with self._stream_context(lane.copy_stream):
             lane.copy_stream.wait_event(ready)
             for value in out.values():  # eager outputs must outlive the copies
                 value.record_stream(lane.copy_stream)
-            hosts = [self._to_host(stage, out, i, batch_size) for i in range(batch_size)]
+            for i in range(batch_size):
+                self._to_host(stage, out, i, batch_size, hosts=hosts)
             event = self._device_module.Event()
             event.record(lane.copy_stream)
         return hosts, event
 
-    def _to_host(self, stage, out, i, batch_size) -> dict:
+    def _to_host(self, stage, out, i, batch_size, *, hosts=None) -> dict:
         """Copy request ``i``'s row of every output to the host.
 
         On CUDA each row is copied asynchronously on the current stream into a new pinned buffer, which holds the
@@ -980,17 +1150,20 @@ class Engine:
             out: the dispatch's outputs ``{name: tensor}``.
             i: row index in the batch.
             batch_size: number of requests in the batch.
+            hosts: optional caller-owned list retaining each row before any asynchronous copy.
 
         Returns:
             ``{name: CPU tensor}``.
         """
         host = {}
+        if hosts is not None:
+            hosts.append(host)
         for name, value in out.items():
             row = self._row(stage, name, value, i, batch_size)
             if self._device_module is not None:
                 host_buffer = torch.empty(row.shape, dtype=row.dtype, pin_memory=True)
-                host_buffer.copy_(row, non_blocking=True)
                 host[name] = host_buffer
+                host_buffer.copy_(row, non_blocking=True)
             else:
                 host[name] = row.clone()
         return host
@@ -1036,6 +1209,7 @@ class Engine:
                 if event is not None:
                     event.synchronize()
             except Exception as exc:  # noqa: BLE001 - fail this batch, keep completing the others
+                self._uncertain_keepalive.append(hosts)
                 for request in batch:
                     self._fail_request(request, exc)
                 continue
@@ -1071,11 +1245,18 @@ class Engine:
                 times = {stage: (began - request.ready_at, ended - request.ready_at)
                          for stage, (began, ended, _) in request.timing.items()}
             else:
-                since = request.inputs_ready.elapsed_time
+                # the fast-admission pair (upload event, decode fence) is ready when the later of
+                # the two completes, so a stage's wait counts from the later one -- the smaller
+                # elapsed time of the pair
+                marks = request.inputs_ready if type(request.inputs_ready) is tuple else (request.inputs_ready,)
+
+                def since(event):
+                    return min(mark.elapsed_time(event) for mark in marks)
+
                 times = {stage: (since(began) / 1000, since(ended) / 1000)
                          for stage, (began, ended, _) in request.timing.items()}
-        except (RuntimeError, ValueError):  # timing may be unavailable even for a timing-enabled event
-            return None
+        except (RuntimeError, ValueError, TypeError, AttributeError):
+            return None  # timing may be unavailable even for a timing-enabled event; keep completing requests
         stages = {}
         for stage, (began, ended) in times.items():
             ready = max((times[upstream][1] for upstream in self.stages[stage].depends_on), default=0.0)
@@ -1104,11 +1285,22 @@ class Engine:
             after: event of a failed dispatch's enqueued work; the slot keeps the request's tensors until it completes.
         """
         self._admitted.pop(request.id, None)
+        if after is not None and not isinstance(after, _CompletionFence):
+            after = _CompletionFence(self, after)
         if request.handle is not None:
             if after is not None:
-                self.slots.tensors(request.handle)["failed_dispatch"] = (request.inputs, dict(request.outputs))
+                self.slots.tensors(request.handle)["failed_dispatch"] = (
+                    request.prepared, request.inputs, dict(request.outputs))
             self.slots.release(request.handle, after=after)
             request.handle = None
+        slab, request.upload_slab = request.upload_slab, None
+        if slab is not None and self._upload_batcher is not None:
+            # Successful requests already waited for their final event. A failed dispatch returns
+            # its host slab only after the same completion event as its other request tensors.
+            if isinstance(after, _CompletionFence) and after.event is None:
+                self._upload_batcher.retire(slab)
+            else:
+                self._upload_batcher.release(slab, after=after)
         request.inputs = None
         request.outputs.clear()
         if locked:
