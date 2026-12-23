@@ -6,7 +6,8 @@ import weakref
 import pytest
 import torch
 
-from xinfer.ops.backends.ascend import _native, cann_projection, gemm
+from xinfer.ops.backends.ascend import _native
+from xinfer.ops.backends.ascend.bf16 import cann_projection, gemm
 
 
 @pytest.fixture(autouse=True)
@@ -116,7 +117,7 @@ def test_inference_views_without_a_base_cannot_outlive_their_own_identity(monkey
 
 
 def test_smallm_gateup_pack_follows_weight_lifetime_and_version(monkeypatch):
-    from xinfer.ops.backends.ascend import action_gemm_m16
+    from xinfer.ops.backends.ascend.bf16 import action_gemm_m16
 
     packs = []
     monkeypatch.setattr(action_gemm_m16, "_launch", lambda name, tensors: packs.append(tensors[1]))
@@ -138,7 +139,7 @@ def test_smallm_gateup_pack_follows_weight_lifetime_and_version(monkeypatch):
 
 @pytest.mark.parametrize("inference", [False, True])
 def test_gdn_convolution_sees_inplace_weight_updates(inference):
-    from xinfer.ops.backends.ascend import conv_gemm
+    from xinfer.ops.backends.ascend.bf16 import conv_gemm
 
     with torch.inference_mode(inference):
         weight = torch.arange(32, dtype=torch.bfloat16).reshape(8, 4)
@@ -155,7 +156,7 @@ def test_gdn_convolution_sees_inplace_weight_updates(inference):
 
 @pytest.mark.parametrize("bias", [torch.arange(32.0)[::2], torch.tensor([2.0]).expand(16)])
 def test_gdn_gate_preparation_packs_strided_fp32_bias(monkeypatch, bias):
-    from xinfer.ops.backends.ascend import gdn_vendor
+    from xinfer.ops.backends.ascend.bf16 import gdn_vendor
 
     def launch(name, tensors, scalars):
         _, dt, beta, gpre = tensors
@@ -171,7 +172,7 @@ def test_gdn_gate_preparation_packs_strided_fp32_bias(monkeypatch, bias):
 
 
 def test_gdn_gate_preparation_follows_weight_lifetime_and_version(monkeypatch):
-    from xinfer.ops.backends.ascend import gdn_vendor
+    from xinfer.ops.backends.ascend.bf16 import gdn_vendor
 
     biases = []
 
@@ -199,7 +200,7 @@ def test_gdn_gate_preparation_follows_weight_lifetime_and_version(monkeypatch):
 
 @pytest.mark.parametrize("helper", ["action", "bias", "fused_rmsnorm", "buffered_add_rmsnorm"])
 def test_norm_and_bias_forms_follow_owner_lifetime_and_inplace_updates(helper):
-    from xinfer.ops.backends.ascend import buffered_add_rmsnorm, cann_action, fused_rmsnorm
+    from xinfer.ops.backends.ascend.bf16 import buffered_add_rmsnorm, cann_action, fused_rmsnorm
 
     action = cann_action.CannAction.__new__(cann_action.CannAction)
     convert = {"action": action._one_plus, "bias": cann_projection._bias_fp32,
@@ -219,7 +220,7 @@ def test_norm_and_bias_forms_follow_owner_lifetime_and_inplace_updates(helper):
 
 
 def test_existing_fp32_norm_and_bias_forms_are_not_cached_as_their_own_owner():
-    from xinfer.ops.backends.ascend import buffered_add_rmsnorm, fused_rmsnorm
+    from xinfer.ops.backends.ascend.bf16 import buffered_add_rmsnorm, fused_rmsnorm
 
     weight = torch.ones(8)
     for convert in (cann_projection._bias_fp32, fused_rmsnorm._weight32, buffered_add_rmsnorm._weight32):

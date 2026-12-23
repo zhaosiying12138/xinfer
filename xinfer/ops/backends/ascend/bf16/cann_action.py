@@ -432,7 +432,7 @@ class CannAction:
                 for tensor in (bias, cos, sin, k_cache, v_cache)
             )
         ):
-            from xinfer.ops.backends.ascend.adarmsnorm import Adarmsnorm
+            from xinfer.ops.backends.ascend.bf16.adarmsnorm import Adarmsnorm
 
             activation, _ = Adarmsnorm()(
                 x, modulation, float(eps), True, row_class=row_class

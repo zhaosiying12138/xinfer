@@ -21,9 +21,9 @@ def _platform(kind="ascend", arch="future-chip"):
 def isolated_backend(monkeypatch):
     """Reload Ascend modules into an isolated registry and restore production bindings afterwards."""
     registry_module = importlib.import_module("xinfer.ops.registry")
-    module_names = ("xinfer.ops.backends.ascend._torch_attn", "xinfer.ops.backends.ascend.norm",
-                    "xinfer.ops.backends.ascend.gemm", "xinfer.ops.backends.ascend.attn",
-                    "xinfer.ops.backends.ascend.rope", "xinfer.ops.backends.ascend.flow",
+    module_names = ("xinfer.ops.backends.ascend.bf16._torch_attn", "xinfer.ops.backends.ascend.bf16.norm",
+                    "xinfer.ops.backends.ascend.bf16.gemm", "xinfer.ops.backends.ascend.bf16.attn",
+                    "xinfer.ops.backends.ascend.bf16.rope", "xinfer.ops.backends.ascend.bf16.flow",
                     "xinfer.ops.backends.ascend.official")
     registry = OpRegistry()
     for name in ops.registry.names():
@@ -219,7 +219,7 @@ def test_legacy_eager_only_entries_do_not_replace_graph_safe_implementations(iso
                                       "masked_joint_attention", "prefix_attention", "kvcache_attention",
                                       "prefix_kvcache_attention"])
 def test_graph_attention_preserves_masks_and_cache_updates(operator):
-    from xinfer.ops.backends.ascend import _torch_attn
+    from xinfer.ops.backends.ascend.bf16 import _torch_attn
 
     rng = torch.Generator().manual_seed(37)
     q = torch.randn(2, 3, 4, 8, generator=rng)
@@ -257,7 +257,7 @@ def test_graph_attention_preserves_masks_and_cache_updates(operator):
 
 
 def test_segment_values_are_part_of_the_partial_support_key():
-    from xinfer.ops.backends.ascend.attn import _varlen_key
+    from xinfer.ops.backends.ascend.bf16.attn import _varlen_key
 
     q = torch.zeros(4, 2, 8)
     segments = torch.tensor([0, 2, 4])
@@ -395,7 +395,7 @@ def test_action_norms_fall_back_before_launch_for_other_geometries(isolated_back
     package.Adarmsnorm = lambda: unexpected
     package.double_adarmsnorm_gated_residual_inplace = unexpected
     load()
-    from xinfer.ops.backends.ascend import norm
+    from xinfer.ops.backends.ascend.bf16 import norm
 
     monkeypatch.setattr(norm, "_npu_same_device", lambda *args: True)
     names = ("modulated_rms_norm", "gated_residual_modulated_rms_norm", "identity_layer_norms_")

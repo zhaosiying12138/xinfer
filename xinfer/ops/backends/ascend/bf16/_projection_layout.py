@@ -4,7 +4,7 @@ import weakref
 
 import torch
 
-from xinfer.ops.backends.ascend import fp32_accumulator_epilogue, projection_norm_epilogue
+from xinfer.ops.backends.ascend.bf16 import fp32_accumulator_epilogue, projection_norm_epilogue
 
 _rope_tables = {}
 

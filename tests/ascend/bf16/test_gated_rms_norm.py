@@ -5,8 +5,8 @@ from __future__ import annotations
 import pytest
 import torch
 
-from xinfer.ops.backends.ascend import cann_gated_delta_net as cgdn
-from xinfer.ops.backends.ascend import gdn_gated_rms_norm as grn_mod
+from xinfer.ops.backends.ascend.bf16 import cann_gated_delta_net as cgdn
+from xinfer.ops.backends.ascend.bf16 import gdn_gated_rms_norm as grn_mod
 
 
 @pytest.fixture

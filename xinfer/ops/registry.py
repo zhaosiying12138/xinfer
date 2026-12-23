@@ -34,9 +34,10 @@ PLUGIN_GROUP = "xinfer.ops"
 # Built-in backend modules, loaded like ``xinfer.ops`` entry points but without relying on installed package metadata.
 BUILTIN_MODULES = ("xinfer.ops.backends.cuda.attn", "xinfer.ops.backends.cuda.gemm", "xinfer.ops.backends.cuda.norm",
                    "xinfer.ops.backends.cuda.flow", "xinfer.ops.backends.cuda.position",
-                   "xinfer.ops.backends.ascend._torch_attn", "xinfer.ops.backends.ascend.gemm",
-                   "xinfer.ops.backends.ascend.attn", "xinfer.ops.backends.ascend.norm",
-                   "xinfer.ops.backends.ascend.rope", "xinfer.ops.backends.ascend.flow",
+                   "xinfer.ops.backends.ascend.bf16._torch_attn", "xinfer.ops.backends.ascend.bf16.gemm",
+                   "xinfer.ops.backends.ascend.bf16.attn", "xinfer.ops.backends.ascend.bf16.norm",
+                   "xinfer.ops.backends.ascend.bf16.rope", "xinfer.ops.backends.ascend.bf16.flow",
+                   "xinfer.ops.backends.ascend.mxfp8",
                    "xinfer.ops.backends.ascend.official",
                    "xinfer.ops.backends.ascend.cann", "xinfer.ops.backends.rpu.registration")
 STRICT_ENV = "XINFER_OPS_STRICT"

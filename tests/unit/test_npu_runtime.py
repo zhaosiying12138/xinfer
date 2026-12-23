@@ -8,7 +8,7 @@ from xinfer.engine.cudagraph import CUDAGraphConfig, CUDAGraphMiss
 from xinfer.config import resolve
 from xinfer.models.interface import HandoffSpec, OutputSpec, PreparedRequest, Stage, StageGraph, TensorSpec, VLAModel
 from xinfer.ops import reference
-from xinfer.ops.backends.ascend import _torch_attn
+from xinfer.ops.backends.ascend.bf16 import _torch_attn
 from xinfer.platforms import resolve_platform
 from xinfer.platforms.devices import device_module_for, graph_api_for
 

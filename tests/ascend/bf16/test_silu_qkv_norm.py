@@ -6,8 +6,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from xinfer.ops.backends.ascend import cann_gated_delta_net as cgdn
-from xinfer.ops.backends.ascend import gdn_silu_qkv_norm as sqn_mod
+from xinfer.ops.backends.ascend.bf16 import cann_gated_delta_net as cgdn
+from xinfer.ops.backends.ascend.bf16 import gdn_silu_qkv_norm as sqn_mod
 
 
 @pytest.fixture

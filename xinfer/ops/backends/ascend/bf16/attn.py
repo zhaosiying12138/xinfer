@@ -15,8 +15,9 @@ from numbers import Integral
 
 import torch
 
-from xinfer.ops.backends.ascend import _native, _torch_attn
-from xinfer.ops.backends.ascend._gated_pack import gated_pack
+from xinfer.ops.backends.ascend import _native
+from xinfer.ops.backends.ascend.bf16 import _torch_attn
+from xinfer.ops.backends.ascend.bf16._gated_pack import gated_pack
 from xinfer.ops.backends.ascend._support import (
     PLATFORMS,
     PRIORITY,
@@ -28,7 +29,7 @@ from xinfer.ops.backends.ascend._support import (
     partial,
     xc,
 )
-from xinfer.ops.backends.ascend.attention_kvcache import (
+from xinfer.ops.backends.ascend.bf16.attention_kvcache import (
     attention_kvcache,
     attention_kvcache_takes,
     kvcache_layout_ok,

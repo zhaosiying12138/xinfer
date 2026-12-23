@@ -85,7 +85,7 @@ def test_explicit_library_requires_tvm_ffi(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("name", ["rope_d64", "qkv_split_vec"])
 def test_unbuilt_layout_declines_before_launch(monkeypatch, name):
-    module = importlib.import_module(f"xinfer.ops.backends.ascend.{name}")
+    module = importlib.import_module(f"xinfer.ops.backends.ascend.bf16.{name}")
     monkeypatch.setattr(module, "_CALL", None)
     monkeypatch.setattr(module._native, "core_library", lambda: SimpleNamespace())
     with pytest.raises(ValueError, match="not included in this native build"):
@@ -134,6 +134,6 @@ def test_vendor_registration_version_is_independent_of_the_native_library(monkey
 
 
 def test_projection_reuses_the_source_jit_factory():
-    from xinfer.ops.backends.ascend import cann_projection
+    from xinfer.ops.backends.ascend.bf16 import cann_projection
 
     assert cann_projection.accumulator_route is jit_projections.accumulator_route

@@ -5,7 +5,7 @@ import struct
 import pytest
 import torch
 
-from xinfer.ops.backends.ascend import _mxfp8 as mx
+from xinfer.ops.backends.ascend.mxfp8 import ops as mx
 from xinfer.ops.reference import mxfp8 as reference
 
 MAX_K = mx._ZC_RMSNORM_MAX_K
@@ -85,14 +85,14 @@ def test_rmsnorm_quant_npu_general_shapes(npu950, k, add_res):
 
 
 def test_rmsnorm_norm_module_entrypoints(npu950):
-    from xinfer.ops.backends.ascend import norm
+    from xinfer.ops.backends.ascend import mxfp8 as mx_reg
 
     gen = torch.Generator().manual_seed(42)
     x = torch.randn(2, 3, 256, generator=gen).bfloat16().to(npu950)
     res = torch.randn(2, 3, 256, generator=gen).bfloat16().to(npu950)
     w = torch.randn(256, generator=gen).to(npu950)
-    s_got, (q_got, s_got_sc) = norm.mxfp8_add_zero_centered_rms_norm_quantize(x, res, w, 1e-6)
-    q_got0, s_got_sc0 = norm.mxfp8_zero_centered_rms_norm_quantize(x, w, 1e-6)
+    s_got, (q_got, s_got_sc) = mx_reg.mxfp8_add_zero_centered_rms_norm_quantize(x, res, w, 1e-6)
+    q_got0, s_got_sc0 = mx_reg.mxfp8_zero_centered_rms_norm_quantize(x, w, 1e-6)
     s_ref, (q_ref, s_ref_sc) = reference.add_zero_centered_rms_norm_quantize(x.cpu(), res.cpu(), w.cpu(), 1e-6)
     q_ref0, s_ref_sc0 = reference.zero_centered_rms_norm_quantize(x.cpu(), w.cpu(), 1e-6)
     assert torch.equal(s_got.cpu(), s_ref)

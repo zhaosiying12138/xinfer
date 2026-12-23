@@ -5,7 +5,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from xinfer.ops.backends.ascend import _native, cann_projection, core
+from xinfer.ops.backends.ascend import _native, core
+from xinfer.ops.backends.ascend.bf16 import cann_projection
 from xinfer.ops.reference import gemm as reference
 
 
@@ -50,7 +51,7 @@ def test_missing_finish_reuses_the_projection_without_late_rejection(monkeypatch
 
 
 def test_expanded_rotary_tables_are_shared_only_while_sources_are_valid():
-    from xinfer.ops.backends.ascend._projection_layout import _expanded_rope
+    from xinfer.ops.backends.ascend.bf16._projection_layout import _expanded_rope
 
     cos, sin = torch.ones(5, 4), torch.zeros(5, 4)
     first = _expanded_rope(cos, sin)
@@ -62,7 +63,7 @@ def test_expanded_rotary_tables_are_shared_only_while_sources_are_valid():
 
 
 def test_gdn_split_scales_the_fp32_accumulator_before_rounding(monkeypatch):
-    from xinfer.ops.backends.ascend import _projection_layout as layout, finishbf16, projection_norm_epilogue
+    from xinfer.ops.backends.ascend.bf16 import _projection_layout as layout, finishbf16, projection_norm_epilogue
 
     x = torch.zeros(1, 2048, dtype=torch.bfloat16)
     x[0, :2] = torch.tensor([1, 1 / 256])
@@ -87,7 +88,7 @@ def test_gdn_split_scales_the_fp32_accumulator_before_rounding(monkeypatch):
 
 @pytest.mark.parametrize("split_size", [4096, 7168])
 def test_other_split_points_bypass_the_fixed_width_kernel(monkeypatch, split_size):
-    from xinfer.ops.backends.ascend import gemm
+    from xinfer.ops.backends.ascend.bf16 import gemm
 
     def unexpected(*args):
         pytest.fail("a fixed-width ZBA path was selected for a different split")
@@ -103,7 +104,7 @@ def test_other_split_points_bypass_the_fixed_width_kernel(monkeypatch, split_siz
 
 
 def test_fused_projection_execution_errors_do_not_fall_back(monkeypatch):
-    from xinfer.ops.backends.ascend import _projection_layout as layout
+    from xinfer.ops.backends.ascend.bf16 import _projection_layout as layout
 
     def fail(*args):
         raise RuntimeError("launch failed")
@@ -115,7 +116,7 @@ def test_fused_projection_execution_errors_do_not_fall_back(monkeypatch):
 
 
 def test_composite_projection_does_not_activate_previously_unselected_fusions(monkeypatch):
-    from xinfer.ops.backends.ascend import fused_rmsnorm, gemm
+    from xinfer.ops.backends.ascend.bf16 import fused_rmsnorm, gemm
 
     def unselected(*args, **kwargs):
         pytest.fail("the composite operator activated an unselected fusion")
@@ -133,7 +134,7 @@ def test_composite_projection_does_not_activate_previously_unselected_fusions(mo
 
 
 def test_untuned_qkv_layout_uses_reference():
-    from xinfer.ops.backends.ascend import gemm
+    from xinfer.ops.backends.ascend.bf16 import gemm
 
     packed = torch.randn(1, 3, 12)
     q_weight, k_weight = torch.randn(2), torch.randn(2)
@@ -145,7 +146,7 @@ def test_untuned_qkv_layout_uses_reference():
 
 @pytest.mark.parametrize("typed", [True, False], ids=["tvm-ffi", "ctypes"])
 def test_qkv_split_with_fp32_weights_uses_separate_query_and_gate(monkeypatch, typed):
-    from xinfer.ops.backends.ascend import gemm
+    from xinfer.ops.backends.ascend.bf16 import gemm
 
     rows = 3
     packed = torch.randn(1, rows, 5120, generator=torch.Generator().manual_seed(42)).bfloat16()
@@ -202,7 +203,7 @@ def test_qkv_split_with_fp32_weights_uses_separate_query_and_gate(monkeypatch, t
 
 @pytest.mark.parametrize("fused_first", [False, True], ids=["packed-first", "head-major-first"])
 def test_m16_qkv_native_and_composed_finishes_both_return_packed_rows(monkeypatch, fused_first):
-    from xinfer.ops.backends.ascend import cann_action, gemm
+    from xinfer.ops.backends.ascend.bf16 import cann_action, gemm
 
     rows, heads, kv_heads, head_dim, start = 16, 16, 2, 128, 768
     q_width, kv_width = heads * head_dim, kv_heads * head_dim

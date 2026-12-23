@@ -17,8 +17,7 @@ import torch
 
 from xinfer.ops.backends.ascend import _native
 from xinfer.ops.backends.ascend._support import PLATFORMS, PRIORITY, VERSION, bridge, canonical, partial, xc
-from xinfer.ops.backends.ascend.norm import add_rms_norm, norm_library
-from xinfer.ops.backends.ascend import _mxfp8
+from xinfer.ops.backends.ascend.bf16.norm import add_rms_norm, norm_library
 from xinfer.ops.reference import gemm as reference
 from xinfer.ops.registry import register
 
@@ -119,7 +118,7 @@ def _qkv_rope_split_fallback(x, weight, bias, cos, sin, num_heads, head_dim, *, 
           requires=xc if callable(native_qkv) else None, version=VERSION)
 @partial(_qkv_rope_split_fallback)
 def qkv_rope_split(x, weight, bias, cos, sin, num_heads, head_dim, *, qk_order="standard"):
-    from xinfer.ops.backends.ascend import _projection_layout
+    from xinfer.ops.backends.ascend.bf16 import _projection_layout
 
     split = _projection_layout.qkv_rope_split(x, weight, bias, cos, sin, num_heads, head_dim, cann_projection)
     if split is not None:
@@ -136,7 +135,7 @@ def _gemm_split_fallback(x, weight, split_size, *, row_scale=None):
           requires=xc if callable(native_gemm) else None, version=VERSION)
 @partial(_gemm_split_fallback)
 def gemm_split(x, weight, split_size, *, row_scale=None):
-    from xinfer.ops.backends.ascend import _projection_layout
+    from xinfer.ops.backends.ascend.bf16 import _projection_layout
 
     split = _projection_layout.gemm_split(x, weight, split_size, row_scale, cann_projection)
     if split is not None:
@@ -161,7 +160,7 @@ def qkv_rope_kvcache(x, weight, bias, cos, sin, k_cache, v_cache, start, num_hea
 
 
 try:
-    from xinfer.ops.backends.ascend.cann_action import _qkv_2b_cache_finish_pair as _qkv_2b_pair
+    from xinfer.ops.backends.ascend.bf16.cann_action import _qkv_2b_cache_finish_pair as _qkv_2b_pair
 except Exception:  # builds without the package's CANN bridge module
     _qkv_2b_pair = None
 
@@ -260,11 +259,11 @@ def qkv_norm_split(packed, q_weight, k_weight, num_heads, num_kv_heads, head_dim
         if split is not None:
             return split
     try:
-        from xinfer.ops.backends.ascend.qkv_split_vec import qkv_split_vec as _qkv_vec
+        from xinfer.ops.backends.ascend.bf16.qkv_split_vec import qkv_split_vec as _qkv_vec
     except (ImportError, OSError):
         _qkv_vec = None
     try:
-        from xinfer.ops.backends.ascend.qkv_split_bhsd import qkv_split_bhsd as _qkv_bhsd
+        from xinfer.ops.backends.ascend.bf16.qkv_split_bhsd import qkv_split_bhsd as _qkv_bhsd
     except (ImportError, OSError):
         _qkv_bhsd = None
     if (_qkv_vec is not None
@@ -312,24 +311,3 @@ def qkv_norm_rope_kvcache(x, weight, q_weight, k_weight, cos, sin, k_cache, v_ca
         qk_norm=_qk_norm(q_weight, k_weight, float(eps), zero_centered=True),
         kv_cache=(k_cache, v_cache, int(start)), backend="auto")
 
-
-@register("mxfp8_quantize", backend="ascend", **_mxfp8.MXFP8)
-def mxfp8_quantize(x, *, share_scale_128=True):
-    return _mxfp8.quantize(x, share_scale_128=share_scale_128)
-
-
-@register("mxfp8_gemm_epilogue", backend="ascend", deterministic=False, **_mxfp8.MXFP8)
-def mxfp8_gemm_epilogue(x, weight, bias=None, *, activation=None, residual=None, row_mask=None, out_quant=False):
-    return _mxfp8.gemm_epilogue(
-        x, weight, bias, activation=activation, residual=residual, row_mask=row_mask, out_quant=out_quant
-    )
-
-
-@register("mxfp8_gemm_glu_quantize", backend="ascend", deterministic=False, **_mxfp8.MXFP8)
-def mxfp8_gemm_glu_quantize(x, weight):
-    return _mxfp8.gemm_glu_quantize(x, weight)
-
-
-@register("mxfp8_qkv_rope_epilogue", backend="ascend", deterministic=False, **_mxfp8.MXFP8)
-def mxfp8_qkv_rope_epilogue(x, weight, bias, cos, sin, num_heads, head_dim):
-    return _mxfp8.qkv_rope_epilogue(x, weight, bias, cos, sin, num_heads, head_dim)

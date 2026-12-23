@@ -127,7 +127,7 @@ def add_rms_h2048w(x, residual, weight, eps):
 def gemm_add_rmsnorm(x, weight, residual, norm_weight, epsilon, projection):
     """Fused GEMM + add + RMSNorm for action M=16 sites when ``action_gemm_m16`` does not claim the shape."""
     try:
-        from xinfer.ops.backends.ascend import action_gemm_m16 as _agm  # noqa: F401
+        from xinfer.ops.backends.ascend.bf16 import action_gemm_m16 as _agm  # noqa: F401
     except Exception:
         pass
     else:

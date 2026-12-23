@@ -90,18 +90,19 @@ def bridge(name):
     """A backend kernel module by name; missing modules still raise, absent families return None."""
     if xc is None:
         return None
-    module_name = f"xinfer.ops.backends.ascend.{name}"
-    try:
-        module = import_module(module_name)
-    except ModuleNotFoundError as exc:
-        missing = exc.name or ""
-        if missing == module_name or module_name.startswith(missing + "."):
-            return None
-        raise
-    path = getattr(module, "__file__", None)
-    if not path or not Path(path).resolve().is_relative_to(Path(__file__).resolve().parent):
-        raise RuntimeError(f"{module_name} must come from the in-tree ascend backend package")
-    return module
+    for module_name in (f"xinfer.ops.backends.ascend.bf16.{name}", f"xinfer.ops.backends.ascend.{name}"):
+        try:
+            module = import_module(module_name)
+        except ModuleNotFoundError as exc:
+            missing = exc.name or ""
+            if missing == module_name or module_name.startswith(missing + "."):
+                continue
+            raise
+        path = getattr(module, "__file__", None)
+        if not path or not Path(path).resolve().is_relative_to(Path(__file__).resolve().parent):
+            raise RuntimeError(f"{module_name} must come from the in-tree ascend backend package")
+        return module
+    return None
 
 
 def _key(value):

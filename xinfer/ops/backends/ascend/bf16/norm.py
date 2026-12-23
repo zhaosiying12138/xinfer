@@ -16,7 +16,6 @@ import torch
 from xinfer.ops.backends.ascend._support import (
     PLATFORMS, PRIORITY, VERSION, canonical, entry, has_functions, partial, xc,
 )
-from xinfer.ops.backends.ascend import _mxfp8
 from xinfer.ops.reference.norm import (
     add_rms_norm as reference_add_rms_norm,
     add_zero_centered_rms_norm as reference_add_zero_centered_rms_norm,
@@ -57,7 +56,7 @@ def add_rms_norm(x, residual, weight, eps):
     )
     if contig_bf16:
         try:
-            from xinfer.ops.backends.ascend import buffered_add_rmsnorm
+            from xinfer.ops.backends.ascend.bf16 import buffered_add_rmsnorm
 
             if x.dim() == 2 and x.shape[-1] == 1280:
                 return buffered_add_rmsnorm.add_rms_v1280(x, residual, weight, eps)
@@ -67,7 +66,7 @@ def add_rms_norm(x, residual, weight, eps):
             pass
         if x.shape == (1, 16, 1024) and weight.dtype == torch.float32:
             try:
-                from xinfer.ops.backends.ascend import fused_rmsnorm
+                from xinfer.ops.backends.ascend.bf16 import fused_rmsnorm
 
                 return fused_rmsnorm.add_rms_m16(x, residual, weight, eps)
             except (ImportError, OSError):
@@ -108,13 +107,13 @@ def rms_norm(x, weight, eps):
         and 0 < eps <= torch.finfo(torch.float32).max
     ):
         try:
-            from xinfer.ops.backends.ascend import fused_rmsnorm
+            from xinfer.ops.backends.ascend.bf16 import fused_rmsnorm
 
             return fused_rmsnorm.rms_m16(x, weight, eps)
         except (ImportError, OSError):
             pass
     try:
-        from xinfer.ops.backends.ascend import rms_plans
+        from xinfer.ops.backends.ascend.bf16 import rms_plans
 
         plan = rms_plans.plain_rms(x, weight, eps)
         if plan is not None:
@@ -178,7 +177,7 @@ def add_zero_centered_rms_norm(x, residual, weight, eps):
     if _add_rms is None:
         return reference_add_zero_centered_rms_norm(x, residual, weight, eps)
     try:
-        from xinfer.ops.backends.ascend import projection_norm_epilogue
+        from xinfer.ops.backends.ascend.bf16 import projection_norm_epilogue
     except (ImportError, OSError):
         pass
     else:
@@ -189,7 +188,7 @@ def add_zero_centered_rms_norm(x, residual, weight, eps):
 
 
 def _bind_add_zero_centered_rms_norm(*, layer_index):
-    from xinfer.ops.backends.ascend import fused_norm_reduction
+    from xinfer.ops.backends.ascend.bf16 import fused_norm_reduction
 
     if layer_index < fused_norm_reduction.FROM_LAYER:
         return add_zero_centered_rms_norm
@@ -289,17 +288,3 @@ def identity_layer_norms_(residual, branch, branch_gate, input_modulation, post_
                        pinned_post_modulation=pinned_post_modulation, pinned_rows=pinned_rows)
     return gate
 
-
-@register("mxfp8_layer_norm_quantize", backend="ascend", **_mxfp8.MXFP8)
-def mxfp8_layer_norm_quantize(x, weight, bias, eps):
-    return _mxfp8.layer_norm_quantize(x, weight, bias, eps, layer_norm_cast)
-
-
-@register("mxfp8_zero_centered_rms_norm_quantize", backend="ascend", **_mxfp8.MXFP8)
-def mxfp8_zero_centered_rms_norm_quantize(x, weight, eps):
-    return _mxfp8.rmsnorm_quantize(x, weight, eps)
-
-
-@register("mxfp8_add_zero_centered_rms_norm_quantize", backend="ascend", **_mxfp8.MXFP8)
-def mxfp8_add_zero_centered_rms_norm_quantize(x, residual, weight, eps):
-    return _mxfp8.rmsnorm_quantize(x, weight, eps, residual=residual)

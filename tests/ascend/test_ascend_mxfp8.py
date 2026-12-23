@@ -8,9 +8,10 @@ import pytest
 import torch
 
 from xinfer.observability.op_cost import _bytes
-from xinfer.ops.backends.ascend import _mxfp8 as mx
-from xinfer.ops.backends.ascend import _mxfp8_scales as _mxfp8
-from xinfer.ops.backends.ascend import _native, _rotary, norm
+from xinfer.ops.backends.ascend.mxfp8 import ops as mx
+from xinfer.ops.backends.ascend.mxfp8 import scales as _mxfp8
+from xinfer.ops.backends.ascend import _native, mxfp8 as mx_reg
+from xinfer.ops.backends.ascend.bf16 import _rotary
 from xinfer.ops.layout.mxfp8 import BLOCK, scale_elements, scale_offsets
 from xinfer.ops.reference import mxfp8 as reference
 
@@ -116,11 +117,11 @@ def test_norms_quantize_the_bf16_result_with_shared_scales(fake_npu):
     residual = torch.randn(x.shape, generator=generator).bfloat16()
     weight = torch.linspace(0, 8, 128)
     bias = torch.ones_like(weight)
-    _assert_pair(norm.mxfp8_layer_norm_quantize(x, weight, bias, 1e-6),
+    _assert_pair(mx_reg.mxfp8_layer_norm_quantize(x, weight, bias, 1e-6),
                  reference.layer_norm_quantize(x, weight, bias, 1e-6))
-    _assert_pair(norm.mxfp8_zero_centered_rms_norm_quantize(x, weight, 1e-6),
+    _assert_pair(mx_reg.mxfp8_zero_centered_rms_norm_quantize(x, weight, 1e-6),
                  reference.zero_centered_rms_norm_quantize(x, weight, 1e-6))
-    summed, pair = norm.mxfp8_add_zero_centered_rms_norm_quantize(x, residual, weight, 1e-6)
+    summed, pair = mx_reg.mxfp8_add_zero_centered_rms_norm_quantize(x, residual, weight, 1e-6)
     expected_sum, expected = reference.add_zero_centered_rms_norm_quantize(x, residual, weight, 1e-6)
     assert torch.equal(summed, expected_sum)
     _assert_pair(pair, expected)

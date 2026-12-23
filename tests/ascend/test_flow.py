@@ -62,7 +62,7 @@ def test_bf16_head_declines_before_entering_the_fp32_launcher(monkeypatch):
 
 
 def test_flow_binding_preserves_its_input_and_packs_integer_pinned_rows(monkeypatch):
-    from xinfer.ops.backends.ascend import flow
+    from xinfer.ops.backends.ascend.bf16 import flow
 
     def launch(x, h, weight, *, out=None, pinned=None, **kwargs):
         assert pinned.dtype == torch.int32
@@ -124,7 +124,7 @@ def test_embedding_declines_unsafe_pointer_types_before_launch(monkeypatch, name
 
 
 def test_embedding_binding_packs_integer_head_indices(monkeypatch):
-    from xinfer.ops.backends.ascend import flow
+    from xinfer.ops.backends.ascend.bf16 import flow
 
     def launch(x, weight, *, head_index, **kwargs):
         assert head_index.dtype == torch.int32

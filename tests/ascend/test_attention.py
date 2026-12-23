@@ -9,8 +9,10 @@ import pytest
 import torch
 
 from xinfer.ops.backends.ascend import (
-    _gated_pack,
     _native,
+)
+from xinfer.ops.backends.ascend.bf16 import (
+    _gated_pack,
     attention_kvcache as akv,
     attn,
     cann_attention,

@@ -52,7 +52,7 @@ def test_identity_norm_keeps_inplace_rows_and_shared_scalar_options(monkeypatch,
 
 
 def test_action_norm_checks_gate_layout_and_pinned_operands(monkeypatch):
-    from xinfer.ops.backends.ascend import norm
+    from xinfer.ops.backends.ascend.bf16 import norm
 
     monkeypatch.setattr(norm, "_npu_same_device", lambda first, *rest: all(t.device == first.device for t in rest))
     x = torch.ones(2, 16, 1024, dtype=torch.bfloat16)
@@ -74,7 +74,7 @@ def test_action_norm_checks_gate_layout_and_pinned_operands(monkeypatch):
 
 
 def test_ascend_norm_binding_preserves_the_layer_threshold(monkeypatch):
-    from xinfer.ops.backends.ascend import fused_norm_reduction, norm
+    from xinfer.ops.backends.ascend.bf16 import fused_norm_reduction, norm
 
     monkeypatch.setattr(fused_norm_reduction, "FROM_LAYER", 8)
     inputs = torch.ones(1, 3, 4), torch.ones(1, 3, 4), torch.zeros(4), 1e-6

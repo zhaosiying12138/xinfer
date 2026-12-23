@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from xinfer.ops.backends.ascend import _rotary
+from xinfer.ops.backends.ascend.bf16 import _rotary
 from xinfer.ops.reference.gemm import rope_qk_heads
 from xinfer.ops.reference.rope import rope_full as reference_rope_full
 

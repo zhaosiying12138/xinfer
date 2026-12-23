@@ -15,7 +15,7 @@ import torch
 import torch.nn.functional as F
 from xinfer.ops.backends.ascend.core import CORE
 try:
-    from xinfer.ops.backends.ascend import (
+    from xinfer.ops.backends.ascend.bf16 import (
         gdn_beta_decay as _beta_mod,
         gdn_gated_rms_norm as _grn_mod,
         gdn_silu_qkv_norm as _sqn_mod,
@@ -28,7 +28,7 @@ except ImportError:
 
 def _square_cast_qksq(x_t, tokens, two_hk, dk):
     try:
-        from xinfer.ops.backends.ascend import square_cast
+        from xinfer.ops.backends.ascend.bf16 import square_cast
     except (ImportError, OSError):
         return None
     else:
@@ -37,7 +37,7 @@ def _square_cast_qksq(x_t, tokens, two_hk, dk):
 
 def _square_cast_rawsq(out, tokens, hv, dv):
     try:
-        from xinfer.ops.backends.ascend import square_cast
+        from xinfer.ops.backends.ascend.bf16 import square_cast
     except (ImportError, OSError):
         return None
     else:
@@ -127,7 +127,7 @@ class CannGatedDeltaNet:
 
         x_t = None
         try:
-            from xinfer.ops.backends.ascend import conv_gemm
+            from xinfer.ops.backends.ascend.bf16 import conv_gemm
 
             x_t = conv_gemm.conv_mixed_tokenmajor(qkv, conv_weight)
         except (ImportError, OSError):
@@ -142,7 +142,7 @@ class CannGatedDeltaNet:
             q, k, v = _qkv_fused
         if _qkv_fused is None and gdn_layout_apply:
             try:
-                from xinfer.ops.backends.ascend.gdn_layout import gdrapply as _gdrapply
+                from xinfer.ops.backends.ascend.bf16.gdn_layout import gdrapply as _gdrapply
             except (ImportError, OSError):
                 gdn_layout_apply = False
                 x_t = None
@@ -203,7 +203,7 @@ class CannGatedDeltaNet:
             and zba.stride(-2) == hv * (dv + 2)
         ):
             try:
-                from xinfer.ops.backends.ascend import gdn_vendor as _gdnv_mod
+                from xinfer.ops.backends.ascend.bf16 import gdn_vendor as _gdnv_mod
             except (ImportError, OSError):
                 gdnv = None
             else:
@@ -252,7 +252,7 @@ class CannGatedDeltaNet:
                 and norm_weight.is_contiguous()
             ):
                 try:
-                    from xinfer.ops.backends.ascend.gdn_layout import gdrtailmix as _gdrtailmix
+                    from xinfer.ops.backends.ascend.bf16.gdn_layout import gdrtailmix as _gdrtailmix
                 except (ImportError, OSError):
                     pass
                 else:

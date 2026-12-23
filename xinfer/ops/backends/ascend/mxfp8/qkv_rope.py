@@ -29,7 +29,8 @@ from __future__ import annotations
 
 import torch
 
-from xinfer.ops.backends.ascend import _aot, _mxfp8
+from xinfer.ops.backends.ascend import _aot
+from xinfer.ops.backends.ascend.mxfp8 import ops as _mxfp8
 from xinfer.ops.reference import mxfp8 as reference_mx
 from xinfer.ops.reference.gemm import rope_qk_heads
 

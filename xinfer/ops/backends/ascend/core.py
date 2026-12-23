@@ -624,7 +624,7 @@ class _CarriedRope:
     and bhsd launchers ride the binding's own rope_full envelope)."""
 
     def full(self, q, k, cos, sin, interleave, rotary_dim):
-        from xinfer.ops.backends.ascend._rotary import has_npu_rotary, npu_rope_full
+        from xinfer.ops.backends.ascend.bf16._rotary import has_npu_rotary, npu_rope_full
         from xinfer.ops.reference.rope import rope_full
 
         if not interleave and has_npu_rotary() and q.device.type == "npu":
@@ -642,7 +642,7 @@ def _carried_attention_varlen(q, k, v, cu_seqlens=None, max_seqlen=None, causal=
         raise ValueError("the unified ascend library carries no causal/gated varlen entry")
     if cu_seqlens is None:
         raise ValueError("the varlen entry requires cu_seqlens")
-    import xinfer.ops.backends.ascend.cann_attention as _cann_attention
+    import xinfer.ops.backends.ascend.bf16.cann_attention as _cann_attention
 
     bridge = getattr(_carried_attention_varlen, "_bridge", None)
     if bridge is None:
@@ -720,7 +720,7 @@ def __getattr__(name):
     if name in _CLASS_ENTRIES:
         import importlib
         module = importlib.import_module(
-            "xinfer.ops.backends.ascend."
+            "xinfer.ops.backends.ascend.bf16."
             + ("cann_gated_delta_net" if name == "CannGatedDeltaNet" else "adarmsnorm"))
         return getattr(module, name)
     entry = _EXPORTS.get(name)

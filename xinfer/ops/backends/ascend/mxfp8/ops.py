@@ -16,7 +16,7 @@ import torch.nn.functional as F
 
 from xinfer.ops.backends.ascend import _native
 from xinfer.ops.backends.ascend._aot import launch as _launch
-from xinfer.ops.backends.ascend._mxfp8_scales import (
+from xinfer.ops.backends.ascend.mxfp8.scales import (
     _AscendMxScale,
     _pack_swizzle,
     _prepare_bias,
@@ -24,7 +24,7 @@ from xinfer.ops.backends.ascend._mxfp8_scales import (
     _unpack_swizzle,
     _wrap_scale,
 )
-from xinfer.ops.backends.ascend._rotary import has_npu_rotary, npu_packed_qkv_rope
+from xinfer.ops.backends.ascend.bf16._rotary import has_npu_rotary, npu_packed_qkv_rope
 from xinfer.ops.backends.ascend._support import PLATFORMS, PRIORITY
 from xinfer.ops.layout.mxfp8 import BLOCK, SHARED_BLOCK, scale_elements, scale_offsets
 from xinfer.ops.reference import mxfp8 as reference

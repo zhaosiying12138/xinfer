@@ -6,7 +6,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from xinfer.ops.backends.ascend import gdn_beta_decay as bd_mod
+from xinfer.ops.backends.ascend.bf16 import gdn_beta_decay as bd_mod
 
 
 @pytest.fixture

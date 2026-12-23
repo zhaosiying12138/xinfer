@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from xinfer.ops.backends.ascend import _mxfp8 as mx
+from xinfer.ops.backends.ascend.mxfp8 import ops as mx
 from xinfer.ops.reference import mxfp8 as reference
 
 

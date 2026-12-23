@@ -5,8 +5,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from xinfer.ops.backends.ascend import _mxfp8 as mx
-from xinfer.ops.backends.ascend import _mxfp8_scales as mx_scales
+from xinfer.ops.backends.ascend.mxfp8 import ops as mx
+from xinfer.ops.backends.ascend.mxfp8 import scales as mx_scales
 from xinfer.ops.backends.ascend import _native
 from xinfer.ops.layout.mxfp8 import BLOCK
 from xinfer.ops.reference import mxfp8 as reference
