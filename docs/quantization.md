@@ -15,13 +15,14 @@ QuantConfig(groups={"vision.blocks": "mxfp8", "vision.merger": "mxfp8", "prefill
 After the checkpoint is loaded, `process_weights(model)` converts each
 layer once, before weights are shared or graphs captured. Models may define
 presets (`quantization="<preset>"`), or take a `QuantConfig` or a dict with `groups`, `default` and
-`options`; WALL-OSS-1.0-Nano defines `"bf16"` (default), `"mxfp8"` and `"nvfp4"`. Its MXFP8 preset covers the vision blocks and the prompt stream with a fixed 1×128 scale recipe. Its NVFP4 preset is the Wall-X NVFP4 recipe: `nvfp4` for the vision transformer and `nvfp4_mse` for the prompt stream, whose DeltaNet z/b/a projection stays BF16. For individual stages, use `{"groups":{"vision":"mxfp8"}}` or `{"groups":{"prefill":"mxfp8"}}` (or `nvfp4`, `nvfp4_mse`). See the [WALL-OSS-1.0-Nano design](models/wall_oss_1_0_nano_design.md). WALL-OSS-0.5 uses BF16.
+`options`; WALL-OSS-1.0-Nano defines `"bf16"` (default), `"mxfp8"`, `"nvfp4"`, and `"hifloat8"` (Ascend 950DT), and WALL-OSS-0.5 defines `"bf16"` (default), `"mxfp8"`, and `"hifloat8"` on Ascend 950DT. The MXFP8 preset covers the vision blocks and the prompt stream with a fixed 1×128 scale recipe. Its NVFP4 preset is the Wall-X NVFP4 recipe: `nvfp4` for the vision transformer and `nvfp4_mse` for the prompt stream, whose DeltaNet z/b/a projection stays BF16. The Ascend-exclusive `hifloat8` preset quantizes all backbone linear layers across Vision, VLM Prefill, and Action Expert (plus Cube Attention on `WALL-OSS-1.0-Nano` when `quantize_attention=True`). For individual stages, use `{"groups":{"vision":"mxfp8"}}` or `{"groups":{"prefill":"mxfp8"}}` (or `hifloat8`, `nvfp4`, `nvfp4_mse`). See [HiFloat8](hifloat8.md) and the [WALL-OSS-1.0-Nano design](models/wall_oss_1_0_nano_design.md).
 
 ## Methods
 
 | Method | Weights | Forward |
 |---|---|---|
 | `bf16` (default) | loaded dtype | `linear` operator |
+| `hifloat8` | 8-bit tapered HiFloat8 (`uint8`) + per-tensor FP32 scale (`amax` or `mse` grid search) | static or dynamic per-tensor quantization + `aclnnQuantMatmulV5` (`FRACTAL_NZ` weights, `uint64` scale ABI, fused norm/SwiGLU/GeLU/AdaRMSNorm quantizers, `hf8_smallm_cube`, and Cube Attention on Ascend 950DT) |
 | `mxfp8` | E4M3 + E8M0 block scales, quantized from the BF16 weight; BF16 weight dropped | quantize the BF16 input per row, block-scaled GEMM with BF16 output (fused forms below) |
 | `nvfp4` | E2M1 + E4M3 block scales from the block amax, quantized from the BF16 weight; BF16 weight dropped | quantize the BF16 input per row, block-scaled GEMM with the bias in the epilogue, BF16 output |
 | `nvfp4_mse` | as `nvfp4`, but each block scale is chosen by an MSE search under a per-tensor global scale | as `nvfp4`; the global scale multiplies the FP32 accumulator and the bias is added to the BF16 output |
@@ -122,9 +123,15 @@ The reference divides exactly. The Wall-X kernels are built with fast-math (appr
 `__expf`): where an exact quotient is a rounding tie or within a few ulps of one, they may pick the neighbouring
 scale or element.
 
+## HiFloat8 format
+
+HiFloat8 (`HiF8`) is a tapered 8-bit floating-point format supported natively on Ascend 950DT (`arch35`). The torch reference in `xinfer/ops/reference/hifloat8.py` defines its 1-sign, Huffman-encoded dot/exponent/mantissa layout (256-entry silicon-exact LUT, round-half-away-from-zero):
+- **Elements**: Dynamic range up to `±32768`, with `3-bit` mantissa precision across the high-density core `[0.0625, 16]` (`2^-4` to `2^4`), `2-bit` mantissa in `[1/256, 0.0625)` and `(16, 256]`, and `1-bit` / `0-bit` mantissa in the outer tails (`max_normal = 32768`, `quant_max = 16.0` for `amax/16` scaling).
+- **Scales**: Single per-tensor FP32 scale (`weight_scale` / `act_scale`), zero block-scale memory overhead. Offline static calibration (`tools/quantize_hifloat8.py`) combines 1D MSE weight scaling, tapered-headroom balanced Output-MSE static `act_scale` optimization (`s >= act_amax / 128`), and gated 5-line algebraic SwiGLU `up_proj`/`down_proj` channel balancing; see [HiFloat8](hifloat8.md) and the [Ascend 950DT HiFloat8 report](reports/ascend_950dt_hifloat8_vla_report.md).
+
 ## Backends
 
-PyTorch provides reference operators for MXFP8 and NVFP4. On CUDA (SM120), the kernel library accelerates the WALL-OSS-1.0-Nano MXFP8 preset; the NVFP4 preset runs on the reference operators. See the [kernel guide](kernels.md) to build it and check the selected operators.
+PyTorch provides reference operators for MXFP8, NVFP4, and HiFloat8. On CUDA (SM120), the kernel library accelerates the WALL-OSS-1.0-Nano MXFP8 preset; the NVFP4 preset runs on the reference operators. On Ascend 950DT (`ascend950dt9582`), CANN 9.3.0 and `xinfer/ops/backends/ascend/{mxfp8,hifp8}/` accelerate both MXFP8 (`1×128`) and HiFloat8 (`uint64` scale ABI, `FRACTAL_NZ`, 39 fused TileLang/`STATIC_ASCENDC` vector & Cube kernels). See the [kernel guide](kernels.md) and [Ascend guide](ascend950dt.md) to build and inspect selected operators.
 
 ## Tests
 
@@ -132,5 +139,6 @@ PyTorch provides reference operators for MXFP8 and NVFP4. On CUDA (SM120), the k
 |---|---|
 | `tests/unit/test_mxfp8.py` | reference format, error bounds and fused references (CPU); fusable forms: BF16 equals the eager composition bitwise, MXFP8 tracks BF16 (CPU) |
 | `tests/unit/test_nvfp4.py` | reference format against hand-computed codes and scales, MSE scale search, fused references, GEMM epilogues (CPU); `nvfp4` and `nvfp4_mse` layers and their fusable forms (CPU); the GEMM-family forms against their definitions (CPU); reference GEMM vs `torch._scaled_mm` NVFP4, the GEMM the Wall-X service ran for the shapes without a CUTLASS kernel (GPU, sm100 or newer); xcompute's NVFP4 operators against the references at WALL-OSS-1.0-Nano's shapes (GPU) |
+| `tests/unit/test_hifloat8.py`, `tests/unit/test_hifloat8_calib.py`, `tests/ascend/test_hifloat8_contracts.py` | HiFloat8 encode/decode reference and roundtrip precision, tapered-headroom Output-MSE & algebraic SwiGLU balancing, `quantization_config.json` v1 export, SQNR/open-loop metrics, and Ascend `hifp8` contracts (CPU/NPU) |
 
-Quantization changes are checked as in [precision](precision.md): agreement with the reference composition, and the internal precision gate.
+Quantization changes are checked as in [precision](precision.md): agreement with the reference composition, LIBERO SQNR/open-loop checks, and the internal precision gate.

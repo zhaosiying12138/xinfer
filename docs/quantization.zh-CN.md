@@ -10,13 +10,14 @@ from xinfer.models.layers.quantization import QuantConfig
 QuantConfig(groups={"vision.blocks": "mxfp8", "vision.merger": "mxfp8", "prefill": "mxfp8"})
 ```
 
-checkpoint 加载完成后，`process_weights(model)` 在权重被共享或 graph 被捕获之前，把每一层转换一次。模型可以定义预设（`quantization="<preset>"`），也可以接受一个 `QuantConfig`，或一个包含 `groups`、`default` 和 `options` 的 dict；WALL-OSS-1.0-Nano 提供 `"bf16"`（默认）、`"mxfp8"` 和 `"nvfp4"` 三种预设。MXFP8 对视觉块和提示词路径使用固定的 1×128 缩放。NVFP4 预设即 Wall-X 的 NVFP4 方案：视觉 Transformer 用 `nvfp4`，提示词路径用 `nvfp4_mse`，其中 DeltaNet 的 z/b/a 投影保留 BF16。单独启用其中一个阶段可用 `{"groups":{"vision":"mxfp8"}}` 或 `{"groups":{"prefill":"mxfp8"}}`（也可以是 `nvfp4`、`nvfp4_mse`）。详见 [WALL-OSS-1.0-Nano 设计](models/wall_oss_1_0_nano_design.zh-CN.md)。WALL-OSS-0.5 使用 BF16。
+checkpoint 加载完成后，`process_weights(model)` 在权重被共享或 graph 被捕获之前，把每一层转换一次。模型可以定义预设（`quantization="<preset>"`），也可以接受一个 `QuantConfig`，或一个包含 `groups`、`default` 和 `options` 的 dict；WALL-OSS-1.0-Nano 提供 `"bf16"`（默认）、`"mxfp8"`、`"nvfp4"` 与 `"hifloat8"`（昇腾 950DT）预设，WALL-OSS-0.5 在昇腾 950DT 上提供 `"bf16"`（默认）、`"mxfp8"` 与 `"hifloat8"` 预设。MXFP8 对视觉块和提示词路径使用固定的 1×128 缩放。NVFP4 预设即 Wall-X 的 NVFP4 方案：视觉 Transformer 用 `nvfp4`，提示词路径用 `nvfp4_mse`，其中 DeltaNet 的 z/b/a 投影保留 BF16。昇腾专属的 `hifloat8` 预设量化视觉、预填充与动作专家的全部主干线性层（在 `WALL-OSS-1.0-Nano` 开启 `quantize_attention=True` 时一并启用 Cube 注意力）。单独启用其中一个阶段可用 `{"groups":{"vision":"mxfp8"}}` 或 `{"groups":{"prefill":"mxfp8"}}`（也可以是 `hifloat8`、`nvfp4`、`nvfp4_mse`）。详见 [HiFloat8](hifloat8.zh-CN.md) 和 [WALL-OSS-1.0-Nano 设计](models/wall_oss_1_0_nano_design.zh-CN.md)。
 
 ## 方法
 
 | 方法 | 权重 | 前向 |
 |---|---|---|
 | `bf16`（默认） | 加载时的 dtype | `linear` 算子 |
+| `hifloat8` | 8 位渐缩 HiFloat8（`uint8`）+ 逐张量 FP32 缩放因子（`amax` 或 `mse` 网格搜索） | 静态或动态逐张量量化 + `aclnnQuantMatmulV5`（`FRACTAL_NZ` 权重、`uint64` 缩放 ABI、融合 Norm/SwiGLU/GeLU/AdaRMSNorm 量化、`hf8_smallm_cube` 与昇腾 950DT Cube 注意力） |
 | `mxfp8` | E4M3 + E8M0 块缩放因子，由 BF16 权重量化得到；丢弃 BF16 权重 | 逐行量化 BF16 输入，块缩放 GEMM，输出 BF16（融合形式见下文） |
 | `nvfp4` | E2M1 + E4M3 块缩放因子（由块 amax 得到），由 BF16 权重量化得到；丢弃 BF16 权重 | 逐行量化 BF16 输入，块缩放 GEMM，bias 在 epilogue 中相加，输出 BF16 |
 | `nvfp4_mse` | 同 `nvfp4`，但每个块缩放因子是在逐张量全局缩放因子下通过 MSE 搜索选出的 | 同 `nvfp4`；全局缩放因子乘到 FP32 累加器上，bias 加到 BF16 输出上 |
@@ -100,9 +101,15 @@ WALL-OSS-1.0-Nano 的各阶段不经线性层，直接调用 xcompute GEMM 系�
 
 参考实现做精确除法。Wall-X kernel 以 fast-math 编译（近似除法、`rsqrtf`、`__expf`）：当精确的商恰为舍入平局点或与之相差几个 ulp 以内时，它们可能选到相邻的缩放值或元素。
 
+## HiFloat8 格式
+
+HiFloat8（`HiF8`）是昇腾 950DT（`arch35`）原生支持的渐缩 8 位浮点格式。`xinfer/ops/reference/hifloat8.py` 中的 torch 参考实现定义了其 1 位符号、Huffman 编码点/指数/尾数布局（256 项硬件精确 LUT，半值远离零舍入）：
+- **元素**：动态范围覆盖至 `±32768`，在高密度核心区间 `[0.0625, 16]`（`2^-4` 至 `2^4`）提供 `3-bit` 尾数精度，在 `[1/256, 0.0625)` 和 `(16, 256]` 提供 `2-bit` 尾数，外侧长尾为 `1-bit` / `0-bit`（`max_normal = 32768`，`amax/16` 缩放对应 `quant_max = 16.0`）。
+- **缩放因子**：单一逐张量 FP32 缩放因子（`weight_scale` / `act_scale`），零分块缩放元字节开销。离线静态校准工具（`tools/quantize_hifloat8.py`）结合 1D MSE 权重缩放、渐缩动态范围均衡 Output-MSE 静态激活缩放（`s >= act_amax / 128`）与门控 5 行代数 SwiGLU `up_proj`/`down_proj` 通道平衡；详见 [HiFloat8 指南](hifloat8.zh-CN.md)与[昇腾 950DT HiFloat8 技术报告](reports/ascend_950dt_hifloat8_vla_report.zh-CN.md)。
+
 ## 后端
 
-PyTorch 提供 MXFP8 和 NVFP4 的参考算子。在 CUDA（SM120）上，kernel 库可以加速 WALL-OSS-1.0-Nano 的 MXFP8 预设；NVFP4 预设运行参考算子。编译和所选算子的检查方法见 [kernel 指南](kernels.zh-CN.md)。
+PyTorch 提供 MXFP8、NVFP4 和 HiFloat8 的参考算子。在 CUDA（SM120）上，kernel 库可以加速 WALL-OSS-1.0-Nano 的 MXFP8 预设；NVFP4 预设运行参考算子。在昇腾 950DT（`ascend950dt9582`）上，CANN 9.3.0 与 `xinfer/ops/backends/ascend/{mxfp8,hifp8}/` 同时加速 MXFP8（`1×128`）和 HiFloat8（`uint64` 缩放 ABI、`FRACTAL_NZ`、39 个 TileLang/`STATIC_ASCENDC` 融合向量与 Cube 内核）。编译与所选算子检查方法见 [kernel 指南](kernels.zh-CN.md)和[昇腾指南](ascend950dt.zh-CN.md)。
 
 ## 测试
 
@@ -110,5 +117,6 @@ PyTorch 提供 MXFP8 和 NVFP4 的参考算子。在 CUDA（SM120）上，kernel
 |---|---|
 | `tests/unit/test_mxfp8.py` | 参考格式、误差界和融合参考实现（CPU）；可融合形式：BF16 与 eager 组合逐位一致，MXFP8 贴近 BF16（CPU） |
 | `tests/unit/test_nvfp4.py` | 参考格式对照手算的编码和缩放因子、MSE 缩放值搜索、融合参考实现、GEMM epilogue（CPU）；`nvfp4` 和 `nvfp4_mse` 层及其可融合形式（CPU）；GEMM 系列形式对照其定义（CPU）；参考 GEMM 对比 `torch._scaled_mm` NVFP4，即 Wall-X 服务在没有 CUTLASS kernel 的形状上所用的 GEMM（GPU，sm100 或更新）；xcompute 的 NVFP4 算子在 WALL-OSS-1.0-Nano 的形状上对照参考实现（GPU） |
+| `tests/unit/test_hifloat8.py`、`tests/unit/test_hifloat8_calib.py`、`tests/ascend/test_hifloat8_contracts.py` | HiFloat8 编解码参考与往返精度、渐缩余量 Output-MSE 与代数 SwiGLU 通道平衡、`quantization_config.json` v1 导出、SQNR/开环评测指标及昇腾 `hifp8` 契约（CPU/NPU） |
 
-量化改动按[精度](precision.zh-CN.md)中的方式检查：与参考组合的一致性，以及内部精度门禁。
+量化改动按[精度](precision.zh-CN.md)中的方式检查：与参考组合的一致性、LIBERO SQNR/开环评测，以及内部精度门禁。

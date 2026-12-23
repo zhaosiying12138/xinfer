@@ -208,8 +208,13 @@ Assets: `XINFER_WALL_OSS_0_5_CHECKPOINT`, `XINFER_WALL_OSS_0_5_REFERENCE` (direc
 
 ## Ascend 950DT
 
-Measured on Ascend 950DT (`ascend950dt9582`, CANN 9.3.0, PyTorch 2.10.0, TorchNPU and `xinfer_kernels_ascend.so`) with [wall_oss_0_5.env](../../examples/ascend/wall_oss_0_5.env). Closed-loop capacity uses CPU image preprocessing and 8 rounds of 80 requests per robot (first 20 excluded).
+Measured on Ascend 950DT (`ascend950dt9582`, CANN 9.3.0, PyTorch 2.10.0, TorchNPU and `xinfer_kernels_ascend.so`, `H=16, M_vit=2112, P=768`) with [wall_oss_0_5.env](../../examples/ascend/wall_oss_0_5.env), [wall_oss_0_5_mxfp8.env](../../examples/ascend/wall_oss_0_5_mxfp8.env), and [wall_oss_0_5_hifloat8.env](../../examples/ascend/wall_oss_0_5_hifloat8.env), plus calibrated static HiFloat8 (`HiFloat8 Final`: tapered-headroom balanced Output-MSE static `act_scale` + gated algebraic SwiGLU balancing). Single-request DVPP P50 uses `image_preprocess_device="gpu"`; closed-loop capacity uses CPU image preprocessing and 8 rounds of 80 requests per robot (first 20 excluded, zero-underflow linear capacity reported).
 
 | Composition | Vision | Prefill | Action | Stage sum | DVPP P50 | CPU P50 | Capacity (robots) | Server P50 / P95 | Peak throughput |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| BF16 | 13.17 ms | 15.66 ms | 7.33 ms | 36.17 ms | 40.0 ms | 41.6 ms | 5 | 113.3 / 131.5 ms | 30.7 req/s |
+| BF16 | 13.13 ms | 16.85 ms | 7.45 ms | 37.43 ms | 45.0 ms | 47.1 ms | 6 | 170.0 / 176.4 ms | 34.4 req/s |
+| MXFP8 (1×128, V+P) | 18.84 ms | 21.39 ms | 7.43 ms | 47.66 ms | 55.0 ms | 57.2 ms | 4 | 164.5 / 171.6 ms | 25.1 req/s |
+| HiFloat8 Direct Dyn | 11.10 ms | 10.86 ms | 22.66 ms | 44.61 ms | 51.5 ms | — | 7 | 104.6 / 126.7 ms | 39.8 req/s |
+| HiFloat8 Final (static) | 7.50 ms | 8.62 ms | 7.08 ms | 23.19 ms | 29.6 ms | 32.4 ms | 10 | 136.6 / 153.3 ms | 59.2 req/s |
+
+On 40 open-source LIBERO trajectories against BF16 reference, all-3-stage `HiFloat8 Final` achieves `0.019865` raw MAE (`-14.9%` vs `MXFP8 All-3` `0.023335`, `-7.7%` vs `MXFP8 V+P` `0.021527`), `0.010824` unwrapped MAE (matching `MXFP8 All-3` `0.010798`), and `0.2906` unwrapped max error (`-38.2%` vs `MXFP8 All-3` `0.4705`, `-30.5%` vs `MXFP8 V+P` `0.4182`, `-65.9%` vs `HiFloat8 Direct` `0.8517`), with exact determinism (`max_abs_diff = 0.0`) and `captures_after_warmup == 0`. `HiFloat8 Final` sustains zero RTC underflow through 12 robots and peaks at `59.2 req/s` at 11 robots (`+72.1%` vs BF16, `+135.9%` vs MXFP8). See [Ascend 950DT HiFloat8 Report](../reports/ascend_950dt_hifloat8_vla_report.md).

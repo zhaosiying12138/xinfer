@@ -16,11 +16,11 @@ WALL-OSS-0.5 的架构由 Qwen2.5-VL（3B 语言模型、32 个 block 的 ViT）
 | 输入/输出处理 | 在生产 Wall-X 4B 服务的 42 个请求的服务抓包上与其逐位一致；可选在 GPU 上解码和缩放各视角图像（`image_preprocess_device="gpu"`，非逐位一致；见[下文](#部署选项processingconfig)） |
 | 执行 | 共置（colocated）的 `Engine`（[docs/engine.md](../engine.zh-CN.md)）：每阶段多个通道（lane）、链式派发、CUDA graph（与 eager 逐位一致）。optimized 组合每次派发一个请求；参考组合在负载下 action 阶段跨不同 prompt 长度和 RTC 延迟以 B1–B8 组批，每个请求与其单独运行相差在舍入级以内（[验证](wall_oss_0_5_validation.zh-CN.md)） |
 | 服务 | `xinfer.entrypoints.serve`，基于 WebSocket + msgpack，兼容 x2robot 桌面客户端（[服务](../serving.zh-CN.md)） |
-| 精度 | 仅 BF16 |
+| 精度 | BF16；昇腾 950DT 可选 HiFloat8（全线性阶段，保留 BF16 FIA）与 MXFP8（1×128，视觉与预填充）（[HiFloat8 指南](../hifloat8.zh-CN.md)） |
 | Attention | 安装 flash-attn 时，ViT 和 prompt 的 attention 使用 flash-attn 后端；action 的 attention 使用 xcompute 的 `attention_kvcache`（optimized 组合）或 flash-attn（参考组合） |
 | 数值一致性 | 与参考组合一致，由 `tests/models/test_wall_oss_0_5_optimized.py` 和 `tests/models/test_wall_oss_0_5_parity.py` 检查；optimized 组合还通过了内部精度门禁（[精度](../precision.zh-CN.md#如何检查一致性)） |
 | 速度 | RTX 5090，optimized 组合：阶段 graph vision 15.6、prefill 21.3、action 7.3 ms（768 token 的桶、5 步，共 44.2 ms）；`Policy.infer` 47.3 ms（P50）。参考组合：50.9 ms 和 54.1 ms（[验证](wall_oss_0_5_validation.zh-CN.md#延迟)）。Jetson Thor（xcompute `c0d03ca` 为 SM110 构建，默认时钟，视图在设备上处理）：三轮单请求 P50 为 94.6–96.0 ms（引擎 89.1–91.1 ms），不用 SM110 算子时为 132–145 ms（引擎 127–142 ms）（[设计](wall_oss_0_5_design.zh-CN.md#optimized-组合)） |
-| 尚未支持 | optimized 组合 action 阶段的组批、静态 prompt 的 KV 复用（实测收益约 0.2 ms，不计划实现）、MXFP8、NVFP4 |
+| 尚未支持 | optimized 组合 action 阶段的组批、静态 prompt 的 KV 复用（实测收益约 0.2 ms，不计划实现）、NVFP4 |
 
 ## 环境要求
 

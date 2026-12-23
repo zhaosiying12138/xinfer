@@ -12,6 +12,7 @@ XInfer 为每个模型提供两种组合。参考组合（`numerics="reference"`
 | optimized 对照参考，逐阶段 | `tests/models/test_wall_oss_0_5_optimized.py` | optimized 组合的每个阶段与参考组合在相同输入下的结果比较，在容差内；CUDA graph 回放与 eager 运行逐位一致 |
 | 两种组合的结构 | `tests/models/test_wall_oss_0_5_tiny.py`、`tests/models/test_wall_oss_1_0_nano_tiny.py` | 在 CPU 上用很小的随机 checkpoint：权重映射完整，各阶段经由引擎运行，RTC 固定动作原样返回，optimized 组合接近参考组合 |
 | 端到端 | `tests/models/test_wall_oss_1_0_nano_policy.py` | 用给定的 checkpoint 经 `Policy` 运行 WALL-OSS-1.0-Nano，两种组合都覆盖 |
+| 量化 SQNR 与 LIBERO 开环评测 | `tools/eval_sqnr.py`、`tools/eval_open_loop.py` | 在 40 条 LIBERO 轨迹上逐层对比昇腾 `HiFloat8` 与 `MXFP8 (1×128)`、BF16 参考的权重/激活/输出 SQNR 与解包裹/连续动作 MAE（见[昇腾 950DT HiFloat8 报告](reports/ascend_950dt_hifloat8_vla_report.zh-CN.md)） |
 
 使用真实 checkpoint 的测试需要 GPU 和模型资产（各测试列出所需的环境变量），缺少时跳过。小随机 checkpoint 的测试在 CI 中运行。WALL-OSS-1.0-Nano 的 optimized 组合还在完整 checkpoint 上与其 BF16 采样器逐阶段比较过（[WALL-OSS-1.0-Nano 验证](models/wall_oss_1_0_nano_validation.zh-CN.md#与-bf16-采样器的数值对齐)）。
 

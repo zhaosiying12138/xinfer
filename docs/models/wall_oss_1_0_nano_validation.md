@@ -2,7 +2,7 @@
 
 English | [简体中文](wall_oss_1_0_nano_validation.zh-CN.md)
 
-The sections below report BF16 measurements on an NVIDIA GeForce RTX 5090 (the November 13 single-request latency and serving capacity run, and earlier per-stage and BF16-sampler accuracy checks), followed by BF16 and MXFP8 validation on [Ascend 950DT](#ascend-950dt). See the [performance table](../performance.md) and [model guide](wall_oss_1_0_nano.md).
+The sections below report BF16 measurements on an NVIDIA GeForce RTX 5090 (the November 13 single-request latency and serving capacity run, and earlier per-stage and BF16-sampler accuracy checks), followed by BF16, MXFP8, and HiFloat8 validation on [Ascend 950DT](#ascend-950dt). See the [performance table](../performance.md), [HiFloat8 guide](../hifloat8.md), and [model guide](wall_oss_1_0_nano.md).
 
 ## Single request and serving capacity
 
@@ -45,11 +45,13 @@ The full-checkpoint runs used separately held weights and captured observations.
 
 ## Ascend 950DT
 
-Measured on Ascend 950DT (`ascend950dt9582`, CANN 9.3.0, PyTorch 2.10.0, TorchNPU and `xinfer_kernels_ascend.so`) with [wall_oss_1_0_nano.env](../../examples/ascend/wall_oss_1_0_nano.env) and [wall_oss_1_0_nano_mxfp8.env](../../examples/ascend/wall_oss_1_0_nano_mxfp8.env). Closed-loop capacity uses CPU image preprocessing and 8 rounds of 80 requests per robot (first 20 excluded).
+Measured on Ascend 950DT (`ascend950dt9582`, CANN 9.3.0, PyTorch 2.10.0, TorchNPU and `xinfer_kernels_ascend.so`, `H=16`) with [wall_oss_1_0_nano.env](../../examples/ascend/wall_oss_1_0_nano.env), [wall_oss_1_0_nano_mxfp8.env](../../examples/ascend/wall_oss_1_0_nano_mxfp8.env), [wall_oss_1_0_nano_hifloat8.env](../../examples/ascend/wall_oss_1_0_nano_hifloat8.env), and calibrated static HiFloat8 (`HiFloat8 Final`: tapered-headroom balanced Output-MSE static `act_scale`, gated algebraic SwiGLU balancing, and `quantize_attention=True` Cube Attention). Single-request DVPP and CPU P50 cover all 216 recorded requests (`benchmarks/performance.py` 50-run subset: `18.6 ms` HiFloat8 Final / `19.8 ms` MXFP8 / `21.2 ms` BF16). Closed-loop capacity uses CPU image preprocessing and 8 rounds of 80 requests per robot (first 20 excluded).
 
 | Composition | Vision | Prefill | Action | Stage sum | DVPP P50 | CPU P50 | Capacity (robots) | Server P50 / P95 | Peak throughput |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| BF16 | 4.52 ms | 8.72 ms | 5.51 ms | 18.75 ms | 20.6 ms | 36.0 ms | 15 | 129.1 / 164.5 ms | 84.5 req/s |
-| MXFP8 (vision, prefill) | 3.78 ms | 7.33 ms | 5.50 ms | 16.61 ms | 18.6 ms | 33.2 ms | 19 | 116.8 / 150.9 ms | 104.5 req/s |
+| BF16 | 4.43 ms | 6.64 ms | 5.47 ms | 16.54 ms | 23.7 ms | 38.9 ms | 15 | 122.9 / 146.3 ms | 82.8 req/s |
+| MXFP8 (1×128, V+P) | 4.13 ms | 5.65 ms | 5.47 ms | 15.24 ms | 22.4 ms | 37.4 ms | 16 | 105.9 / 128.9 ms | 91.3 req/s |
+| HiFloat8 Direct Dyn (+Cube Attn) | 5.63 ms | 5.43 ms | 8.87 ms | 19.93 ms | 26.9 ms | — | 15 | 132.5 / 162.7 ms | 82.5 req/s |
+| HiFloat8 Final (static + Cube Attn) | 4.46 ms | 4.45 ms | 4.96 ms | 13.87 ms | 18.9 ms | 34.3 ms | 20 | 104.9 / 129.5 ms | 111.3 req/s |
 
-On the precision gate against the BF16 reference composition, MXFP8 measured relative L2 differences of 0.032–0.072 with `all_deterministic=True` and zero graph captures after warmup.
+On 40 open-source LIBERO trajectories against BF16 reference, all-3-stage + Cube Attention `HiFloat8 Final` achieves `0.097083` raw MAE (`-17.5%` vs `MXFP8 V+P` `0.117718`), `0.829266` raw cosine (`+0.080` vs MXFP8 `0.748852`), `0.056252` unwrapped MAE (`-14.3%` vs `HiFloat8 Direct` `0.065654`), and `4.3416` unwrapped max error (below `MXFP8 V+P` `4.3849`), with exact determinism (`max_abs_diff = 0.0`) and `captures_after_warmup == 0`. `HiFloat8 Final` reaches a bounded knee of `20` robots and `111.3 req/s` (`+34.4%` vs BF16, `+21.9%` vs MXFP8, `0` errors through 21 robots). See [Ascend 950DT HiFloat8 Report](../reports/ascend_950dt_hifloat8_vla_report.md).

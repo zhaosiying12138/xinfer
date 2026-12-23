@@ -25,7 +25,7 @@
 - **Real-time chunking (RTC).** Predict the next action chunk from a new observation while the robot executes the current one.
 - **Ultra-low single-robot latency.** WALL-OSS-1.0-Nano in BF16 measured 20.1 ms P50 per request on an RTX 5090.
 - **Multi-robot serving on one accelerator.** Fine-grained stage scheduling lets inference stages from different requests overlap asynchronously on multiple CUDA streams.
-- **Low-precision quantization.** Apply MXFP8 or NVFP4 to selected groups of linear layers.
+- **Low-precision quantization.** Apply HiFloat8, MXFP8, or NVFP4 to selected groups of linear layers.
 - **Hardware backends.** NVIDIA RTX 5090, Jetson Thor, Ascend 950DT, and HUIXI-AI Rhino RPU (R1) support in development.
 - **High-performance kernels.** Use optimized fused kernels and optional FlashAttention, or plug in another kernel library.
 
@@ -76,8 +76,8 @@ finally:
 
 | Model | Model ID | Precision | Real-time chunking | Guide |
 |---|---|---|---|---|
-| WALL-OSS-1.0-Nano | `wall-oss-1.0-nano` | BF16; optional MXFP8 or NVFP4 for vision and prefill (action stays BF16) | Supported | [Setup and inputs](docs/models/wall_oss_1_0_nano.md) |
-| WALL-OSS-0.5 | `wall-oss-0.5` | BF16 | Supported | [Setup and inputs](docs/models/wall_oss_0_5.md) |
+| WALL-OSS-1.0-Nano | `wall-oss-1.0-nano` | BF16; optional HiFloat8 (all linear stages + Cube Attention on Ascend 950DT), MXFP8, or NVFP4 | Supported | [Setup and inputs](docs/models/wall_oss_1_0_nano.md) |
+| WALL-OSS-0.5 | `wall-oss-0.5` | BF16; optional HiFloat8 (all linear stages) or MXFP8 (vision and prefill) on Ascend 950DT | Supported | [Setup and inputs](docs/models/wall_oss_0_5.md) |
 
 WALL-OSS-0.5 requires the [internal checkpoint layout](docs/models/wall_oss_0_5.md#requirements).
 
@@ -132,28 +132,55 @@ Single-accelerator measurements from `benchmarks/performance.py` using the produ
       <td>WALL-OSS-1.0-Nano</td>
       <td>BF16</td>
       <td>Ascend 950DT</td>
-      <td>20.6 ms</td>
+      <td>23.7 ms</td>
       <td>15</td>
-      <td>129 / 164 ms</td>
-      <td>84.5 req/s</td>
+      <td>123 / 146 ms</td>
+      <td>82.8 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-1.0-Nano</td>
-      <td>MXFP8 vision and prefill</td>
+      <td>MXFP8 (1×128) vision and prefill</td>
       <td>Ascend 950DT</td>
-      <td>18.6 ms</td>
-      <td>19</td>
-      <td>117 / 151 ms</td>
-      <td>104.5 req/s</td>
+      <td>22.4 ms</td>
+      <td>16</td>
+      <td>106 / 129 ms</td>
+      <td>91.3 req/s</td>
+    </tr>
+    <tr>
+      <td>WALL-OSS-1.0-Nano</td>
+      <td>HiFloat8 Final (all linear stages + Cube Attn, static)</td>
+      <td>Ascend 950DT</td>
+      <td>18.9 ms</td>
+      <td>20</td>
+      <td>105 / 129 ms</td>
+      <td>111.3 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-0.5</td>
       <td>BF16</td>
       <td>Ascend 950DT</td>
-      <td>40.0 ms</td>
-      <td>5</td>
-      <td>113 / 132 ms</td>
-      <td>30.7 req/s</td>
+      <td>45.0 ms</td>
+      <td>6</td>
+      <td>170 / 176 ms</td>
+      <td>34.4 req/s</td>
+    </tr>
+    <tr>
+      <td>WALL-OSS-0.5</td>
+      <td>MXFP8 (1×128) vision and prefill</td>
+      <td>Ascend 950DT</td>
+      <td>55.0 ms</td>
+      <td>4</td>
+      <td>165 / 172 ms</td>
+      <td>25.1 req/s</td>
+    </tr>
+    <tr>
+      <td>WALL-OSS-0.5</td>
+      <td>HiFloat8 Final (all linear stages, static)</td>
+      <td>Ascend 950DT</td>
+      <td>29.6 ms</td>
+      <td>10</td>
+      <td>137 / 153 ms</td>
+      <td>59.2 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-1.0-Nano</td>
@@ -198,7 +225,7 @@ See the [benchmark guide](docs/benchmark.md) for commands and the [Nano validati
 | Task | Guides |
 |---|---|
 | Deploy | [Serving](docs/serving.md) · [Configuration](docs/configuration.md) · [Metrics](docs/metrics.md) |
-| Optimize | [Kernels](docs/kernels.md) · [RPU operators](docs/rpu_ops.md) · [Quantization](docs/quantization.md) · [Precision](docs/precision.md) · [Profiling](docs/profiling.md) |
+| Optimize | [Kernels](docs/kernels.md) · [RPU operators](docs/rpu_ops.md) · [Quantization](docs/quantization.md) · [HiFloat8](docs/hifloat8.md) · [Ascend 950DT Report](docs/reports/ascend_950dt_hifloat8_vla_report.md) · [Precision](docs/precision.md) · [Profiling](docs/profiling.md) |
 | Extend | [Architecture and design](docs/design.md) · [Model interface](xinfer/models/interface.py) |
 
 ## Citation
