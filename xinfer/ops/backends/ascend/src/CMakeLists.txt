@@ -122,6 +122,11 @@ xinfer_aot_module(gdnv gdn.gdnv_kernels gdrprep_bf16)
 xinfer_aot_module(gdn_layout gdn.gdn_layout_kernels gdrapply_bf16 gdrtailmix_bf16)
 xinfer_aot_module(conv_gemm gdn.conv_gemm dconv4_c6144)
 xinfer_aot_module(square_cast elem.square_cast_kernels qksq_c6144 rawsq_r128)
+xinfer_aot_module(mx_quant mxfp8.quantize mx_quant mx_quant_fp32)
+xinfer_aot_module(swiglu_mx_quant mxfp8.swiglu_quant swiglu_mx_quant)
+xinfer_aot_module(gelu_tanh_mx_quant mxfp8.gelu_tanh_quant gelu_tanh_mx_quant)
+xinfer_aot_module(zc_rmsnorm_mx_quant mxfp8.rms_norm_quant zc_rmsnorm_mx_quant)
+xinfer_aot_module(mask_mx_rows mxfp8.row_mask mask_mx_rows)
 
 set(XINFER_TORCH_ROOT "" CACHE PATH "The venv site-packages root carrying torch/ and torch_npu/ for the static bridges")
 if(NOT XINFER_TORCH_ROOT)
@@ -154,6 +159,7 @@ set(KERNEL_${_SOC_UC}_SOURCES
   gdn/aot_glue.cc
   denoise/aot_glue.cc
   elem/aot_glue.cc
+  mxfp8/aot_glue.cc
   ${_AOT_OBJECTS}
 )
 

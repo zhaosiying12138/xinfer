@@ -35,12 +35,14 @@ are needed. The TileLang compiler and standard Ascend SDK remain toolchain depen
 | `attn` | unified split-KV cache attention (`attention_kvcache`) and gated packing |
 | `gdn` | Gated DeltaNet preparation and convolution |
 | `norm` | normalization and rotary/split layouts |
+| `mxfp8` | MXFP8 group-scale quantization and fused quantization epilogues |
 | `denoise` | flow input and output |
 | `elem`, `finish` | elementwise and GEMM epilogues |
 | `common` | CANN bridges and build information |
 
 The build links the entries listed in `CMakeLists.txt`. The backend adapters
-define the launch ABIs and supported layouts. Kernel names describe their
+define the launch ABIs and supported layouts. Each per-operator Python module
+under a family directory (such as `mxfp8/quantize.py`) exports `build_programs()`. Kernel names describe their
 operation and, where needed, their specialization: `m16` means 16 rows,
 `h1024` a hidden width of 1024, and `rows8` an eight-row tile.
 FIA V5 names the version of the CANN API.
