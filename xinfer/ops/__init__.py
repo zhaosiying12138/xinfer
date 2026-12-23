@@ -10,7 +10,7 @@ the ``xinfer.ops`` entry point group.
 import logging
 
 from xinfer.ops import reference
-from xinfer.ops.reference import attn, flow, gemm, mxfp8, norm, nvfp4, rope
+from xinfer.ops.reference import attn, flow, gemm, hifloat8, mxfp8, norm, nvfp4, rope
 from xinfer.ops.registry import (
     REFERENCE_BACKEND,
     STRICT_ENV,
@@ -44,7 +44,17 @@ FUSED_OPS = frozenset({"gemm_epilogue", "gemm_split", "gemm_glu_epilogue", "qkv_
                        "qkv_rope_kvcache", "prefix_kvcache_attention", "add_rms_norm", "gemm_add_rms_norm",
                        "mlp_add_rms_norm",
                        "flow_velocity_euler", "mxfp8_gemm_epilogue", "mxfp8_gemm_glu_quantize",
-                       "mxfp8_qkv_rope_epilogue"})
+                       "mxfp8_qkv_rope_epilogue",
+                       "hifloat8_add_rms_norm_quantize", "hifloat8_add_zero_centered_rms_norm_quantize",
+                       "hifloat8_modulated_rms_norm_quantize", "hifloat8_gated_residual_modulated_rms_norm_quantize",
+                       "hifloat8_identity_layer_norms_quantize",
+                       "hifloat8_gemm_epilogue", "hifloat8_gemm_glu_quantize", "hifloat8_qkv_rope_epilogue",
+                       "hifloat8_gemm_rope", "hifloat8_gemm_silu_mul", "hifloat8_gemm_residual",
+                       "hifloat8_attention", "hifloat8_varlen_attention", "hifloat8_segment_attention",
+                       "hifloat8_causal_attention", "hifloat8_gated_causal_attention",
+                       "hifloat8_prefix_kvcache_attention", "hifloat8_gated_kvcache_attention",
+                       "hifloat8_action_attention", "hifloat8_masked_joint_attention",
+                       "hifloat8_chunk_gated_delta_rule", "hifloat8_gated_delta_net"})
 
 for _spec in (
     OpSpec("linear", "linear(x, weight, bias=None) -> Tensor", reference.linear),
@@ -319,7 +329,182 @@ _cuda_kernel_specs = (
 CUDA_FUSED_OPS = frozenset(spec.name for spec in _cuda_kernel_specs)
 for _spec in _cuda_kernel_specs:
     registry.define(_spec)
-del _spec, _cuda_kernel_specs
+
+# Ascend-exclusive HiFloat8 operators (xinfer/ops/reference/hifloat8.py): uint8 weights [N, K] with
+# per-tensor FP32 scales [1] (or selective per-channel [N]), and uint8 activations with static
+# per-tensor [1] or dynamic per-token [M] FP32 scales.
+_hifloat8_kernel_specs = (
+    OpSpec(
+        "hifloat8_quantize",
+        "hifloat8_quantize(x[..., K], *, scale=None, per_tensor=False) -> (uint8[..., K], float32[...])",
+        hifloat8.quantize,
+    ),
+    OpSpec(
+        "hifloat8_gemm",
+        "hifloat8_gemm(a_q, a_scales, w_q[N, K], w_scales, bias=None) -> bf16[M, N]",
+        hifloat8.gemm,
+    ),
+    OpSpec(
+        "hifloat8_gemm_rope",
+        "hifloat8_gemm_rope(a_q, a_scales, w_q, w_scales, bias, table[D/4, M, 4], q_dim, k_dim, head_dim)"
+        " -> bf16[M, N]  # w rows in rope_pair_permutation order",
+        hifloat8.gemm_rope,
+    ),
+    OpSpec(
+        "hifloat8_gemm_silu_mul",
+        "hifloat8_gemm_silu_mul(a_q, a_scales, w_q, w_scales, bias=None) -> bf16[M, N/2]"
+        "  # w rows in gate_up_interleave order",
+        hifloat8.gemm_silu_mul,
+    ),
+    OpSpec(
+        "hifloat8_gemm_residual",
+        "hifloat8_gemm_residual(a_q, a_scales, w_q, w_scales, residual_bf16[M, N], bias=None) -> bf16[M, N]",
+        hifloat8.gemm_residual,
+    ),
+    OpSpec(
+        "hifloat8_layer_norm_quantize",
+        "hifloat8_layer_norm_quantize(x[..., K], weight, bias, eps, *, scale=None, per_tensor=False)"
+        " -> (q[M, K], scales)",
+        hifloat8.layer_norm_quantize,
+    ),
+    OpSpec(
+        "hifloat8_rms_norm_quantize",
+        "hifloat8_rms_norm_quantize(x[..., K], weight[K], eps, *, scale=None, per_tensor=False) -> (q[M, K], scales)",
+        hifloat8.rms_norm_quantize,
+    ),
+    OpSpec(
+        "hifloat8_add_rms_norm_quantize",
+        "hifloat8_add_rms_norm_quantize(x, residual, weight[K], eps, *, scale=None, per_tensor=False)"
+        " -> (residual + x, (q, scales))",
+        hifloat8.add_rms_norm_quantize,
+    ),
+    OpSpec(
+        "hifloat8_zero_centered_rms_norm_quantize",
+        "hifloat8_zero_centered_rms_norm_quantize(x[..., K], weight[K], eps, *, scale=None, per_tensor=False)"
+        " -> (q[M, K], scales)",
+        hifloat8.zero_centered_rms_norm_quantize,
+    ),
+    OpSpec(
+        "hifloat8_add_zero_centered_rms_norm_quantize",
+        "hifloat8_add_zero_centered_rms_norm_quantize(x, residual, weight[K], eps, *, scale=None, per_tensor=False)"
+        " -> (residual + x, (q, scales))",
+        hifloat8.add_zero_centered_rms_norm_quantize,
+    ),
+    OpSpec(
+        "hifloat8_modulated_rms_norm_quantize",
+        "hifloat8_modulated_rms_norm_quantize(x[B, L, K], modulation[B, 3K], eps, *,"
+        " pinned_modulation=None, pinned_rows=None, scale=None, per_tensor=False) -> ((q[M, K], scales), gate)",
+        hifloat8.modulated_rms_norm_quantize,
+    ),
+    OpSpec(
+        "hifloat8_gated_residual_modulated_rms_norm_quantize",
+        "hifloat8_gated_residual_modulated_rms_norm_quantize(residual[B, L, K], branch, branch_gate,"
+        " modulation[B, 3K], eps, *, pinned_modulation=None, pinned_rows=None, scale=None, per_tensor=False)"
+        " -> ((q[M, K], scales), gate, residual_out)",
+        hifloat8.gated_residual_modulated_rms_norm_quantize,
+    ),
+    OpSpec(
+        "hifloat8_identity_layer_norms_quantize",
+        "hifloat8_identity_layer_norms_quantize(residual[B, L, K], branch, branch_gate,"
+        " input_modulation, post_modulation, eps, *, pinned_input_modulation=None,"
+        " pinned_post_modulation=None, pinned_rows=None, scale=None, per_tensor=False)"
+        " -> (gate, (q[M, K], scales))",
+        hifloat8.identity_layer_norms_quantize,
+    ),
+    OpSpec(
+        "hifloat8_silu_mul_quantize",
+        "hifloat8_silu_mul_quantize(gate_up[M, 2K], *, scale=None, per_tensor=False) -> (q[M, K], scales)",
+        hifloat8.silu_mul_quantize,
+    ),
+    OpSpec(
+        "hifloat8_gemm_epilogue",
+        "hifloat8_gemm_epilogue(x(q, s), weight(q[N, K], s), bias=None, *, activation=None, residual=None,"
+        " row_mask=None, out_quant=False, out_scale=None, out_per_tensor=False) -> bf16[M, N] | (q, s)",
+        hifloat8.gemm_epilogue,
+    ),
+    OpSpec(
+        "hifloat8_gemm_glu_quantize",
+        "hifloat8_gemm_glu_quantize(x(q, s), weight(q[2N, K], s), *, scale=None, per_tensor=False)"
+        " -> (q[M, N], scales)",
+        hifloat8.gemm_glu_quantize,
+    ),
+    OpSpec(
+        "hifloat8_qkv_rope_epilogue",
+        "hifloat8_qkv_rope_epilogue(x(q, s), weight(q[3HD, K], s), bias, cos[M, R/2], sin, num_heads, head_dim)"
+        " -> bf16[M, 3HD]",
+        hifloat8.qkv_rope_epilogue,
+    ),
+    OpSpec(
+        "hifloat8_attention",
+        "hifloat8_attention(q[B, H, L, D], k, v, *, scale=None, mask=None, causal=False,"
+        " q_scale=None, k_scale=None, v_scale=None, p_scale=None, quantize_probs=True) -> [B, H, L, D]",
+        hifloat8.attention,
+    ),
+    OpSpec(
+        "hifloat8_varlen_attention",
+        "hifloat8_varlen_attention(q[T, H, D], k, v, cu_seqlens, *, scale=None,"
+        " q_scale=None, k_scale=None, v_scale=None, p_scale=None) -> [T, H, D]",
+        hifloat8.varlen_attention,
+    ),
+    OpSpec(
+        "hifloat8_segment_attention",
+        "hifloat8_segment_attention(q[T, H, D], k, v, cu_seqlens, *, scale=None,"
+        " q_scale=None, k_scale=None, v_scale=None, p_scale=None) -> [T, H, D]",
+        hifloat8.segment_attention,
+    ),
+    OpSpec(
+        "hifloat8_causal_attention",
+        "hifloat8_causal_attention(q[B, L, H, D], k, v, *, scale=None,"
+        " q_scale=None, k_scale=None, v_scale=None, p_scale=None) -> [B, L, H, D]",
+        hifloat8.causal_attention,
+    ),
+    OpSpec(
+        "hifloat8_gated_causal_attention",
+        "hifloat8_gated_causal_attention(q[T, H, D], k, v, gate[T, HD], *, scale=None,"
+        " q_scale=None, k_scale=None, v_scale=None, p_scale=None) -> [T, HD]",
+        hifloat8.gated_causal_attention,
+    ),
+    OpSpec(
+        "hifloat8_prefix_kvcache_attention",
+        "hifloat8_prefix_kvcache_attention(q[B, M, H, D], k_cache, v_cache, prefix_len, new_pos, *, flash_mask=None,"
+        " scale=None, q_scale=None, k_scale=None, v_scale=None, p_scale=None) -> [B, M, HD]",
+        hifloat8.prefix_kvcache_attention,
+    ),
+    OpSpec(
+        "hifloat8_gated_kvcache_attention",
+        "hifloat8_gated_kvcache_attention(q[B, M, H, D], k_cache, v_cache, prefix_len, new_pos, gate,"
+        " *, flash_mask=None, scale=None, q_scale=None, k_scale=None, v_scale=None, p_scale=None) -> [B, M, HD]",
+        hifloat8.gated_kvcache_attention,
+    ),
+    OpSpec(
+        "hifloat8_action_attention",
+        "hifloat8_action_attention(q[B, L, H, D], k, v, k_prompt, v_prompt, num_pinned, prompt_lengths=None,"
+        " *, scale=None, q_scale=None, k_scale=None, v_scale=None, p_scale=None) -> [B, L, H, D]",
+        hifloat8.action_attention,
+    ),
+    OpSpec(
+        "hifloat8_masked_joint_attention",
+        "hifloat8_masked_joint_attention(q[B, L, H, D], k, v, k_prompt, v_prompt, mask,"
+        " *, scale=None, q_scale=None, k_scale=None, v_scale=None, p_scale=None) -> [B, L, H, D]",
+        hifloat8.masked_joint_attention,
+    ),
+    OpSpec(
+        "hifloat8_chunk_gated_delta_rule",
+        "hifloat8_chunk_gated_delta_rule(q[B, L, H, Dk], k, v, g, beta, *, chunk_size=64,"
+        " quantize_alpha_beta=False, q_scale=None, k_scale=None, v_scale=None) -> [B, L, H, Dv]",
+        hifloat8.chunk_gated_delta_rule,
+    ),
+    OpSpec(
+        "hifloat8_gated_delta_net",
+        "hifloat8_gated_delta_net(qkv, zba, conv_weight, A_log, dt_bias, norm_weight, num_k_heads, num_v_heads,"
+        " head_k_dim, head_v_dim, eps, *, quantize_alpha_beta=False, q_scale=None, k_scale=None, v_scale=None)"
+        " -> [B, L, HvDv]",
+        hifloat8.gated_delta_net,
+    ),
+)
+for _spec in _hifloat8_kernel_specs:
+    registry.define(_spec)
+del _spec, _cuda_kernel_specs, _hifloat8_kernel_specs
 
 
 def is_slow_fallback(implementation, device_type: str) -> bool:

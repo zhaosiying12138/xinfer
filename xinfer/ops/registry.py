@@ -38,6 +38,7 @@ BUILTIN_MODULES = ("xinfer.ops.backends.cuda.attn", "xinfer.ops.backends.cuda.ge
                    "xinfer.ops.backends.ascend.bf16.attn", "xinfer.ops.backends.ascend.bf16.norm",
                    "xinfer.ops.backends.ascend.bf16.rope", "xinfer.ops.backends.ascend.bf16.flow",
                    "xinfer.ops.backends.ascend.mxfp8",
+                   "xinfer.ops.backends.ascend.hifp8.ops", "xinfer.ops.backends.ascend.hifp8.attn",
                    "xinfer.ops.backends.ascend.official",
                    "xinfer.ops.backends.ascend.cann", "xinfer.ops.backends.rpu.registration")
 STRICT_ENV = "XINFER_OPS_STRICT"
@@ -240,11 +241,18 @@ class OpTable:
         """
         selections = {}
         for name, implementation in self._selections.items():
-            function = wrap(implementation)
+            def _attach(source_fn, target_fn, _impl=implementation):
+                for attr, sub in (getattr(source_fn, "__dict__", None) or {}).items():
+                    if not attr.startswith("_") and attr != "bind" and callable(sub):
+                        setattr(target_fn, attr, wrap(replace(_impl, function=sub)))
+                return target_fn
+
+            function = _attach(implementation.function, wrap(implementation))
             binder = getattr(implementation.function, "bind", None)
             if binder is not None:
-                def bind(*, layer_index, _i=implementation, _binder=binder):
-                    return wrap(replace(_i, function=_binder(layer_index=layer_index)))
+                def bind(*, layer_index, _i=implementation, _binder=binder, _attach_fn=_attach):
+                    bound = wrap(replace(_i, function=_binder(layer_index=layer_index)))
+                    return _attach_fn(_i.function, bound, _i)
                 function.bind = bind
             selections[name] = replace(implementation, function=function)
         return OpTable(self.platform_name, selections)
