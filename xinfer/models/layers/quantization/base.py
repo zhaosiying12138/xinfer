@@ -251,7 +251,7 @@ def quant_config(value, presets: Mapping[str, QuantConfig]) -> QuantConfig:
 
 METHODS: dict[str, type] = {"bf16": Unquantized}
 # Modules imported on first use of their methods; they add themselves to METHODS.
-_MODULES = {"mxfp8": "mxfp8", "nvfp4": "nvfp4", "nvfp4_mse": "nvfp4"}
+_MODULES = {"mxfp8": "mxfp8", "nvfp4": "nvfp4", "nvfp4_mse": "nvfp4", "hifloat8": "hifloat8"}
 
 
 def make_method(name: str, config: QuantConfig | None = None) -> QuantMethod:
@@ -314,9 +314,10 @@ def process_weights(module: torch.nn.Module) -> dict[str, int]:
         Method name → number of layers processed.
     """
     counts: dict[str, int] = {}
-    for submodule in module.modules():
+    for name, submodule in module.named_modules():
         method = getattr(submodule, "quant", None)
         if isinstance(method, QuantMethod):
+            submodule._quant_prefix = name
             method.process_weights_after_loading(submodule)
             counts[method.name] = counts.get(method.name, 0) + 1
     return counts
