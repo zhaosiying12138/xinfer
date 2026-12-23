@@ -32,6 +32,7 @@ def isolated_backend(monkeypatch):
     monkeypatch.setattr(registry_module, "registry", registry)
     monkeypatch.setattr(registry_module, "BUILTIN_MODULES", ())
     monkeypatch.setattr(_support, "xc", package)
+    monkeypatch.setattr(_support, "PLATFORMS", ())
     monkeypatch.setattr(_support, "bridge", lambda name: None)
 
     def load():
