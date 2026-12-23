@@ -82,6 +82,72 @@ class Normalizer:
         state = torch.load(path, map_location="cpu", weights_only=True)
         return cls(state[f"min.{key}"].numpy().astype(np.float32), state[f"delta.{key}"].numpy().astype(np.float32))
 
+    @classmethod
+    def load_from_checkpoint(cls, checkpoint: Path, kind: str, key: str) -> tuple[Normalizer, str]:
+        """Load ``normalizer_<kind>.pth`` or fall back to embedded safetensors normalizers."""
+        import torch
+
+        pth = checkpoint / f"normalizer_{kind}.pth"
+        pth_state = torch.load(pth, map_location="cpu", weights_only=True) if pth.exists() else None
+        pth_keys: set[str] = set()
+        if pth_state is not None:
+            pth_keys = {
+                k.removeprefix("min.")
+                for k in pth_state
+                if k.startswith("min.") and f"delta.{k.removeprefix('min.')}" in pth_state
+            }
+            if key in pth_keys:
+                return cls(
+                    pth_state[f"min.{key}"].numpy().astype(np.float32),
+                    pth_state[f"delta.{key}"].numpy().astype(np.float32),
+                ), key
+
+        ckpt = None
+        sf_matches: dict[str, str] = {}
+        if (checkpoint / "model.safetensors").exists() or (checkpoint / "model.safetensors.index.json").exists():
+            from xinfer.loader import SafetensorsCheckpoint
+
+            ckpt = SafetensorsCheckpoint(checkpoint)
+            all_sf = set(ckpt.keys())
+            for prefix in (f"model.action_processor.normalizer_{kind}.", f"action_preprocessor.normalizer_{kind}."):
+                for k in all_sf:
+                    if k.startswith(f"{prefix}min."):
+                        emb = k.removeprefix(f"{prefix}min.")
+                        if f"{prefix}delta.{emb}" in all_sf and emb not in sf_matches:
+                            sf_matches[emb] = prefix
+            if key in sf_matches:
+                p = sf_matches[key]
+                return cls(
+                    ckpt.get(f"{p}min.{key}").numpy().astype(np.float32),
+                    ckpt.get(f"{p}delta.{key}").numpy().astype(np.float32),
+                ), key
+
+        def _pick(avail: set[str]) -> str | None:
+            if key in avail:
+                return key
+            if key == NORM_KEY and "ex_normal" in avail:
+                return "ex_normal"
+            if len(avail) == 1:
+                return next(iter(avail))
+            return None
+
+        if pth_state is not None:
+            fb = _pick(pth_keys)
+            if fb is not None:
+                return cls(
+                    pth_state[f"min.{fb}"].numpy().astype(np.float32),
+                    pth_state[f"delta.{fb}"].numpy().astype(np.float32),
+                ), fb
+        if ckpt is not None:
+            fb = _pick(set(sf_matches))
+            if fb is not None:
+                p = sf_matches[fb]
+                return cls(
+                    ckpt.get(f"{p}min.{fb}").numpy().astype(np.float32),
+                    ckpt.get(f"{p}delta.{fb}").numpy().astype(np.float32),
+                ), fb
+        raise KeyError(f"normalizer_{kind} lacks key {key!r} in {checkpoint}")
+
 
 @dataclass(frozen=True)
 class ModelGeometry:
@@ -150,7 +216,7 @@ class ModelGeometry:
             _expect(f"vla_config.{key}", vla.get(key), expected)
         _expect("vla_config.use_x_pred", vla.get("use_x_pred", False), False)
         _expect("vla_config.dim_inputs", list(vla["dim_inputs"]), [text["hidden_size"], vla["action_hidden_size"]])
-        scheduler = vla["noise_scheduler"]
+        scheduler = vla.get("noise_scheduler") or {}
         return cls(
             hidden_size=text["hidden_size"],
             layer_types=tuple(text["layer_types"]),
@@ -289,9 +355,14 @@ class WallOSS10NanoConfig:
         validate_checkpoint_model(root, WALL_OSS_1_0_NANO_ID)
         cj = json.loads((root / "config.json").read_text())
         cy = yaml.safe_load((root / "config.yml").read_text())
-        image = json.loads((root / "preprocessor_config.json").read_text())
+        preproc_path = root / "preprocessor_config.json"
+        if not preproc_path.exists() and (root / "assets" / "processor" / "preprocessor_config.json").exists():
+            preproc_path = root / "assets" / "processor" / "preprocessor_config.json"
+        image = json.loads(preproc_path.read_text())
         _expect("model_type (config.yml)", cy.get("model_type"), "qwen3_5")
-        _expect("image_processor_type", image.get("image_processor_type"), "Qwen2VLImageProcessorFast")
+        proc_type = image.get("image_processor_type")
+        if proc_type not in ("Qwen2VLImageProcessorFast", "Qwen2VLImageProcessor"):
+            _expect("image_processor_type", proc_type, "Qwen2VLImageProcessorFast")
         _expect("temporal_patch_size", image.get("temporal_patch_size"), 2)
 
         task = cy["task"]
@@ -319,11 +390,23 @@ class WallOSS10NanoConfig:
         horizon = int(task["action_horizon_flow"])
         dof_config = tuple((k, int(d)) for k, d in task["dof_config"].items())
         agent_pos_config = tuple((k, int(d)) for k, d in task["agent_pos_config"].items())
-        action_norm = Normalizer.load(root / "normalizer_action.pth", norm_key)
-        state_norm = Normalizer.load(root / "normalizer_propri.pth", norm_key)
-        if (action_norm.min.shape != (horizon, sum(d for _, d in dof_config))
-                or state_norm.min.shape != (sum(d for _, d in agent_pos_config),)):
+        action_dim = sum(d for _, d in dof_config)
+        state_dim = sum(d for _, d in agent_pos_config)
+        action_norm, resolved_norm_key = Normalizer.load_from_checkpoint(root, "action", norm_key)
+        state_norm, _ = Normalizer.load_from_checkpoint(root, "propri", resolved_norm_key)
+        if action_norm.min.shape == (action_dim,) and action_norm.delta.shape == (action_dim,):
+            action_norm = Normalizer(
+                np.broadcast_to(action_norm.min, (horizon, action_dim)).copy(),
+                np.broadcast_to(action_norm.delta, (horizon, action_dim)).copy(),
+            )
+        if (action_norm.min.shape != (horizon, action_dim)
+                or action_norm.delta.shape != (horizon, action_dim)
+                or state_norm.min.shape != (state_dim,)
+                or state_norm.delta.shape != (state_dim,)):
             raise ValueError("normalizer statistics do not match the checkpoint's action/state layout")
+        size_cfg = image.get("size") or {}
+        min_pixels = int(size_cfg.get("shortest_edge", image.get("min_pixels", 65536)))
+        max_pixels = int(size_cfg.get("longest_edge", image.get("max_pixels", 16777216)))
         return cls(
             model=ModelGeometry.load(root),
             image_token_id=cj["image_token_id"],
@@ -332,7 +415,7 @@ class WallOSS10NanoConfig:
             action_horizon=horizon,
             dof_config=dof_config,
             agent_pos_config=agent_pos_config,
-            num_steps=int(cj["vla_config"]["noise_scheduler"]["num_inference_timesteps"]),
+            num_steps=int((cj["vla_config"].get("noise_scheduler") or {}).get("num_inference_timesteps", 10)),
             rtc_rope_gap=int(rtc.get("rope_gap", 0)),
             rtc_max_delay=int(rtc["max_delay"]),
             action_norm=action_norm,
@@ -344,16 +427,16 @@ class WallOSS10NanoConfig:
             resize_factor=int(vision.get("image_factor", 32)),
             resize_min_pixels=int(vision.get("min_pixels", 4096)),
             resize_max_pixels=int(vision.get("max_pixels", 16777216)),
-            min_pixels=int(image["size"]["shortest_edge"]),
-            max_pixels=int(image["size"]["longest_edge"]),
+            min_pixels=min_pixels,
+            max_pixels=max_pixels,
             patch_size=int(image["patch_size"]),
             temporal_patch_size=int(image["temporal_patch_size"]),
             merge_size=int(image["merge_size"]),
             image_mean=tuple(image["image_mean"]),
             image_std=tuple(image["image_std"]),
-            norm_key=norm_key,
+            norm_key=resolved_norm_key,
             embodiment=names[embodiment_type],
-            frequency_hz=FREQUENCY_HZ[norm_key],
+            frequency_hz=FREQUENCY_HZ.get(resolved_norm_key, 32),
             relative_action=bool(text.get("use_relative_action", False)),
             state_bins=int(epilogue["state_bins"]),
             max_instruction_words=int(text.get("max_instruction_words", 256)),

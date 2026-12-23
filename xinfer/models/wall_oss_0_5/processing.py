@@ -48,6 +48,10 @@ IMAGE_PAD = "<|image_pad|>"
 VISION_START = "<|vision_start|>"
 VISION_END = "<|vision_end|>"
 STATE_BINS = 512
+QWEN2_SPLIT_REGEX = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|"
+    r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
 
 
 @dataclass(frozen=True)
@@ -216,26 +220,134 @@ class Normalizer:
             state[f"delta.{key}"].numpy().astype(np.float32),
         )
 
+    @classmethod
+    def load_from_checkpoint(cls, checkpoint: Path, kind: str, key: str) -> Normalizer:
+        """Load ``normalizer_<kind>.pth`` or fall back to safetensors ``action_preprocessor.normalizer_<kind>.*``."""
+        min_t, delta_t = load_wall_oss_0_5_normalizer_tensors(checkpoint, kind, key)
+        return cls(min_t.numpy().astype(np.float32), delta_t.numpy().astype(np.float32))
+
+
+def _resolve_norm_key(available_keys: set[str], requested: str) -> str | None:
+    if requested in available_keys:
+        return requested
+    if requested == "ex_normal":
+        if "x2_normal" in available_keys:
+            return "x2_normal"
+        if len(available_keys) == 1:
+            return next(iter(available_keys))
+    return None
+
+
+def load_wall_oss_0_5_normalizer_tensors(checkpoint: Path, kind: str, key: str) -> tuple[torch.Tensor, torch.Tensor]:
+    """Load ``(min, delta)`` FP32 tensors from ``normalizer_<kind>.pth`` or embedded safetensors keys."""
+    checkpoint = Path(checkpoint)
+    pth = checkpoint / f"normalizer_{kind}.pth"
+    pth_state = torch.load(pth, map_location="cpu", weights_only=True) if pth.exists() else None
+    if pth_state is not None:
+        pth_keys = {
+            k.removeprefix("min.")
+            for k in pth_state
+            if k.startswith("min.") and f"delta.{k.removeprefix('min.')}" in pth_state
+        }
+        if key in pth_keys:
+            return pth_state[f"min.{key}"].to(torch.float32), pth_state[f"delta.{key}"].to(torch.float32)
+    else:
+        pth_keys = set()
+
+    prefix = f"action_preprocessor.normalizer_{kind}."
+    ckpt = None
+    sf_keys: set[str] = set()
+    if (checkpoint / "model.safetensors").exists() or (checkpoint / "model.safetensors.index.json").exists():
+        from xinfer.loader import SafetensorsCheckpoint
+
+        ckpt = SafetensorsCheckpoint(checkpoint)
+        all_sf = set(ckpt.keys())
+        sf_keys = {
+            k.removeprefix(f"{prefix}min.")
+            for k in all_sf
+            if k.startswith(f"{prefix}min.") and f"{prefix}delta.{k.removeprefix(f'{prefix}min.')}" in all_sf
+        }
+        if key in sf_keys:
+            return ckpt.get(f"{prefix}min.{key}").to(torch.float32), ckpt.get(f"{prefix}delta.{key}").to(torch.float32)
+
+    if pth_state is not None:
+        fallback = _resolve_norm_key(pth_keys, key)
+        if fallback is not None:
+            return pth_state[f"min.{fallback}"].to(torch.float32), pth_state[f"delta.{fallback}"].to(torch.float32)
+    if ckpt is not None:
+        fallback = _resolve_norm_key(sf_keys, key)
+        if fallback is not None:
+            return (
+                ckpt.get(f"{prefix}min.{fallback}").to(torch.float32),
+                ckpt.get(f"{prefix}delta.{fallback}").to(torch.float32),
+            )
+    raise KeyError(f"normalizer_{kind} lacks key {key!r} in {checkpoint}")
+
 
 def load_tokenizer(checkpoint: Path):
-    """Load ``tokenizer.json`` and add the Wall-X tokens ``<|propri|>`` (151665) and ``<|action|>`` (151666).
+    """Load ``tokenizer.json`` (or build from ``vocab.json``/``merges.txt``) and add Wall-X tokens."""
+    import json
+    from tokenizers import AddedToken, Tokenizer
 
-    Args:
-        checkpoint: Checkpoint directory.
+    tok_file = checkpoint / "tokenizer.json"
+    if tok_file.exists():
+        tokenizer = Tokenizer.from_file(str(tok_file))
+        if tokenizer.get_vocab_size(with_added_tokens=True) != PROPRI_TOKEN_ID:
+            raise ValueError("tokenizer.json does not end at the base Qwen2.5 vocabulary")
+        tokenizer.add_tokens([PROPRI_TOKEN, ACTION_TOKEN])
+        if (
+            tokenizer.token_to_id(PROPRI_TOKEN) != PROPRI_TOKEN_ID
+            or tokenizer.token_to_id(ACTION_TOKEN) != ACTION_TOKEN_ID
+        ):
+            raise ValueError("added Wall-X tokens did not receive their training ids")
+        return tokenizer
 
-    Returns:
-        A ``tokenizers.Tokenizer``.
+    tokenizer = None
+    vocab_file, merges_file = checkpoint / "vocab.json", checkpoint / "merges.txt"
+    if vocab_file.exists() and merges_file.exists():
+        from tokenizers.models import BPE
 
-    Raises:
-        ValueError: The tokenizer does not end at the base Qwen2.5 vocabulary, or the added tokens did not
-            receive their training ids.
-    """
-    from tokenizers import Tokenizer
+        base_tok = Tokenizer(BPE.from_file(str(vocab_file), str(merges_file)))
+        tok_spec = json.loads(base_tok.to_str())
+        byte_level_cfg = {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": False}
+        tok_spec["normalizer"] = {"type": "NFC"}
+        tok_spec["pre_tokenizer"] = {
+            "type": "Sequence",
+            "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": QWEN2_SPLIT_REGEX}, "behavior": "Isolated", "invert": False},
+                byte_level_cfg,
+            ],
+        }
+        tok_spec["decoder"] = byte_level_cfg
+        tok_spec["post_processor"] = dict(byte_level_cfg)
+        tokenizer = Tokenizer.from_str(json.dumps(tok_spec))
+        cfg_file = checkpoint / "tokenizer_config.json"
+        if cfg_file.exists():
+            declared = json.loads(cfg_file.read_text()).get("added_tokens_decoder", {})
+            for index in sorted(map(int, declared)):
+                if index >= tokenizer.get_vocab_size(with_added_tokens=True):
+                    spec = declared[str(index)]
+                    tokenizer.add_tokens([AddedToken(spec["content"], single_word=spec.get("single_word", False),
+                                                     lstrip=spec.get("lstrip", False), rstrip=spec.get("rstrip", False),
+                                                     normalized=spec.get("normalized", False),
+                                                     special=spec.get("special", False))])
+    else:
+        try:
+            from transformers import AutoTokenizer
 
-    tokenizer = Tokenizer.from_file(str(checkpoint / "tokenizer.json"))
-    if tokenizer.get_vocab_size(with_added_tokens=True) != PROPRI_TOKEN_ID:
-        raise ValueError("tokenizer.json does not end at the base Qwen2.5 vocabulary")
-    tokenizer.add_tokens([PROPRI_TOKEN, ACTION_TOKEN])
+            hf_tok = AutoTokenizer.from_pretrained(str(checkpoint), local_files_only=True, use_fast=True)
+            tokenizer = getattr(hf_tok, "backend_tokenizer", None)
+        except Exception:
+            tokenizer = None
+
+    if tokenizer is None:
+        raise FileNotFoundError(f"neither tokenizer.json nor vocab.json+merges.txt found in {checkpoint}")
+
+    to_add = [t for t in (PROPRI_TOKEN, ACTION_TOKEN) if tokenizer.token_to_id(t) is None]
+    if to_add:
+        if tokenizer.get_vocab_size(with_added_tokens=True) != PROPRI_TOKEN_ID:
+            raise ValueError("tokenizer does not end at the base Qwen2.5 vocabulary")
+        tokenizer.add_tokens(to_add)
     if tokenizer.token_to_id(PROPRI_TOKEN) != PROPRI_TOKEN_ID or tokenizer.token_to_id(ACTION_TOKEN) != ACTION_TOKEN_ID:
         raise ValueError("added Wall-X tokens did not receive their training ids")
     return tokenizer
@@ -475,10 +587,20 @@ class WallOSS05InputProcessor:
         self.model_config = model_config
         self.tokenizer = load_tokenizer(checkpoint)
         self._tokenize = SegmentTokenizer(self.tokenizer)
-        self.action_norm = Normalizer.load(checkpoint / "normalizer_action.pth", self.config.norm_key)
-        self.state_norm = Normalizer.load(checkpoint / "normalizer_propri.pth", self.config.norm_key)
+        self.action_norm = Normalizer.load_from_checkpoint(checkpoint, "action", self.config.norm_key)
+        self.state_norm = Normalizer.load_from_checkpoint(checkpoint, "propri", self.config.norm_key)
         h, d = model_config.action_horizon, model_config.action_dim
-        if self.action_norm.min.shape != (h, d) or self.state_norm.min.shape != (model_config.state_dim,):
+        if self.action_norm.min.shape == (d,) and self.action_norm.delta.shape == (d,):
+            self.action_norm = Normalizer(
+                np.broadcast_to(self.action_norm.min, (h, d)).copy(),
+                np.broadcast_to(self.action_norm.delta, (h, d)).copy(),
+            )
+        if (
+            self.action_norm.min.shape != (h, d)
+            or self.action_norm.delta.shape != (h, d)
+            or self.state_norm.min.shape != (model_config.state_dim,)
+            or self.state_norm.delta.shape != (model_config.state_dim,)
+        ):
             raise ValueError("normalizer statistics do not match the checkpoint's action/state layout")
         if not model_config.use_state_string_representation:
             raise ValueError("only checkpoints with use_state_string_representation are supported")

@@ -110,23 +110,39 @@ def wire_metadata(model_config: WallOSS10NanoConfig) -> dict:
 def load_tokenizer(checkpoint: Path, config: WallOSS10NanoConfig):
     """Load the checkpoint tokenizer as the reference's transformers processor builds it.
 
-    ``tokenizer.json`` is extended by the further added tokens of ``tokenizer_config.json`` (transformers adds
-    them on load), then by the Wall-X tokens ``<|propri|>`` and ``<|action|>`` and the checkpoint's special tokens.
+    ``tokenizer.json`` (in ``checkpoint`` or ``checkpoint/assets/processor``) is extended by the further added tokens
+    of ``tokenizer_config.json`` (transformers adds them on load), then by the Wall-X tokens ``<|propri|>`` and
+    ``<|action|>`` and the checkpoint's special tokens.
 
     Raises:
         ValueError: The Wall-X tokens did not receive their training ids.
     """
     from tokenizers import AddedToken, Tokenizer
 
-    tokenizer = Tokenizer.from_file(str(checkpoint / "tokenizer.json"))
-    declared = json.loads((checkpoint / "tokenizer_config.json").read_text()).get("added_tokens_decoder", {})
+    tok_dir = checkpoint
+    if not (tok_dir / "tokenizer.json").exists() and (checkpoint / "assets" / "processor").is_dir():
+        tok_dir = checkpoint / "assets" / "processor"
+    tok_file = tok_dir / "tokenizer.json"
+    if tok_file.exists():
+        tokenizer = Tokenizer.from_file(str(tok_file))
+    else:
+        from transformers import AutoTokenizer
+
+        hf_tok = AutoTokenizer.from_pretrained(str(tok_dir), local_files_only=True, use_fast=True)
+        tokenizer = hf_tok.backend_tokenizer
+    cfg_file = tok_dir / "tokenizer_config.json"
+    if not cfg_file.exists() and (checkpoint / "tokenizer_config.json").exists():
+        cfg_file = checkpoint / "tokenizer_config.json"
+    declared = json.loads(cfg_file.read_text()).get("added_tokens_decoder", {}) if cfg_file.exists() else {}
     for index in sorted(map(int, declared)):
         if index >= tokenizer.get_vocab_size(with_added_tokens=True):
             spec = declared[str(index)]
             tokenizer.add_tokens([AddedToken(spec["content"], single_word=spec["single_word"], lstrip=spec["lstrip"],
                                              rstrip=spec["rstrip"], normalized=spec["normalized"],
                                              special=spec["special"])])
-    tokenizer.add_tokens([PROPRI_TOKEN, ACTION_TOKEN, *config.special_tokens])
+    extra_tokens = [t for t in (PROPRI_TOKEN, ACTION_TOKEN, *config.special_tokens) if tokenizer.token_to_id(t) is None]
+    if extra_tokens:
+        tokenizer.add_tokens(extra_tokens)
     if tokenizer.token_to_id(PROPRI_TOKEN) != PROPRI_TOKEN_ID or tokenizer.token_to_id(ACTION_TOKEN) != ACTION_TOKEN_ID:
         raise ValueError("added Wall-X tokens did not receive their training ids")
     return tokenizer
