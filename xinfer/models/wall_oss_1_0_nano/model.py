@@ -96,8 +96,15 @@ class WallOSS10Nano(WallXQwen35):
         forwards the remaining options to :class:`WallXQwen35`.
         """
         if isinstance(device, str) and device.split(":", 1)[0] == "rpu":
+            from xinfer.models.layers.quantization import quant_config
             from xinfer.models.wall_oss_1_0_nano.rpu.model import WallOSS10NanoRPU
+            from xinfer.models.wallx.qwen35 import QUANT_PRESETS
 
+            q = options.get("quantization")
+            if q is not None:
+                qc = quant_config(q, QUANT_PRESETS)
+                if "hifloat8" in qc.groups.values() or qc.default == "hifloat8":
+                    raise ValueError(f"HiFloat8 quantization is Ascend-exclusive and not supported on {device!r}")
             return WallOSS10NanoRPU.from_checkpoint(path, device=device, ops=ops, **options)
         model = super().from_checkpoint(path, device=device, ops=ops, **options)
         if model.load_report.unused_keys:
@@ -117,8 +124,8 @@ class WallOSS10Nano(WallXQwen35):
     def build_flow_head(self) -> FlowHead:
         return FlowHead(self.config.action_dim, self.config.model.action_hidden_size)
 
-    def build_optimized_action(self) -> OptimizedAction:
-        return OptimizedAction(self.config, self.flow_head)
+    def build_optimized_action(self, quant: str | None = None, *, hf8_opts: dict | None = None) -> OptimizedAction:
+        return OptimizedAction(self.config, self.flow_head, quant=quant, hf8_opts=hf8_opts)
 
     def checkpoint_mapping(self) -> dict[str, Source]:
         return (optimized_weight_mapping if self.numerics == "optimized" else weight_mapping)(self)
@@ -163,9 +170,32 @@ class WallOSS10Nano(WallXQwen35):
 
     def capabilities(self) -> Capabilities:
         """One request per dispatch in every stage; ``config.num_steps`` Euler steps."""
-        stage_ops = self.stage_ops
+        stage_ops = dict(self.stage_ops)
         if self.numerics == "optimized":
-            stage_ops = dict(OPTIMIZED_STAGE_OPS, vision=self.vision.stage_ops, prefill=self.prefill_stack.stage_ops)
+            stage_ops = dict(
+                OPTIMIZED_STAGE_OPS,
+                vision=self.vision.stage_ops,
+                prefill=self.prefill_stack.stage_ops,
+                action=self.action.stage_ops,
+            )
+        else:
+            if self._quant_groups.get("vision") == "hifloat8":
+                stage_ops["vision"] = (
+                    "layer_norm", "hifloat8_quantize", "hifloat8_gemm", "rotary_embedding",
+                    "varlen_attention", "gelu_tanh", "gelu", "linear",
+                )
+            if self._quant_groups.get("prefill") == "hifloat8":
+                stage_ops["prefill"] = (
+                    "hifloat8_quantize", "hifloat8_gemm", "hifloat8_gemm_silu_mul", "hifloat8_gemm_residual",
+                    "rms_norm", "causal_conv1d", "chunk_gated_delta_rule", "gated_rms_norm",
+                    "rotary_embedding", "causal_attention", "linear",
+                )
+            if self._quant_groups.get("action") == "hifloat8":
+                stage_ops["action"] = (
+                    "hifloat8_quantize", "hifloat8_gemm", "hifloat8_gemm_silu_mul", "hifloat8_gemm_residual",
+                    "ada_rms_norm", "rms_norm", "rotary_embedding", "masked_joint_attention",
+                    "gated_residual", "linear", "silu",
+                )
         return Capabilities(batch_sizes={"vision": (1,), "prefill": (1,), "action": (1,)},
                             num_steps=self.config.num_steps, stage_ops=stage_ops)
 

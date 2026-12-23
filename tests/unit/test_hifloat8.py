@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
+import pytest
 import torch
 
 from xinfer import ops
+from xinfer.models.layers.basic import Linear
+from xinfer.models.layers.quantization import METHODS, QuantConfig, process_weights, use_quant
+from xinfer.models.layers.quantization.hifloat8 import (
+    load_quantization_config,
+    resolve_prequantized_config,
+)
 from xinfer.ops.reference import hifloat8 as ref_hf8
 from xinfer.platforms import resolve_platform
 from xinfer.platforms.interface import Platform, PlatformCapabilities
@@ -177,6 +185,55 @@ def test_hifloat8_opspecs_and_fused_ops_registered(monkeypatch):
     ]
 
 
+def test_hifloat8_quant_method_and_config_v1_schema(tmp_path):
+    table = ops.registry.build_table(resolve_platform("cpu"))
+    cfg = QuantConfig(groups={"vision": "hifloat8"}, options={"hifloat8": {"granularity": "per_tensor",
+                                                                          "allow_cpu": True}})
+    with ops.use_ops(table), use_quant(cfg):
+        layer = Linear(64, 32, bias=True, group="vision").to_empty(device="cpu")
+        with torch.no_grad():
+            layer.weight.normal_(0, 0.1)
+            layer.bias.zero_()
+            layer.weight.data = layer.weight.data.to(torch.bfloat16)
+            layer.bias.data = layer.bias.data.to(torch.bfloat16)
+        assert "hifloat8" in METHODS
+        counts = process_weights(layer)
+        assert counts == {"hifloat8": 1}
+        assert layer.weight_q.shape == (32, 64) and layer.weight_scales.shape == (1,)
+        x = torch.randn(2, 64, dtype=torch.bfloat16)
+        y = layer(x)
+        assert y.shape == (2, 32) and y.dtype == torch.bfloat16
+
+    # CPU without allow_cpu fails
+    cfg_strict = QuantConfig(groups={"vision": "hifloat8"})
+    with ops.use_ops(table), use_quant(cfg_strict):
+        layer2 = Linear(64, 32, bias=False, group="vision").to_empty(device="cpu")
+        with torch.no_grad():
+            layer2.weight.data = torch.randn(32, 64, dtype=torch.bfloat16)
+        with pytest.raises(RuntimeError, match="Ascend-exclusive"):
+            process_weights(layer2)
+
+    # Schema v1 resolution
+    cfg_json = {
+        "schema_version": 1,
+        "quant_method": "hifloat8",
+        "calibration_method": "direct_convert",
+        "granularity": "per_tensor",
+        "act_quant": "static_per_tensor",
+        "weight_scale_mode": "per_tensor",
+        "groups": {"vision": "hifloat8", "prefill": "hifloat8", "action": "hifloat8"},
+        "layer_granularities": {"prefill_stack.layers.0.down": {"weight": "per_channel", "activation": "per_token"}},
+        "quantized_keys": [],
+    }
+    (tmp_path / "quantization_config.json").write_text(json.dumps(cfg_json), encoding="utf-8")
+    loaded = load_quantization_config(tmp_path)
+    assert loaded is not None and loaded["schema_version"] == 1
+    resolved = resolve_prequantized_config(tmp_path, loaded, "hifloat8", {"hifloat8": QuantConfig()}, ("vision",))
+    assert resolved.groups["action"] == "hifloat8"
+    assert resolved.options["hifloat8"]["granularity"] == "per_tensor"
+    assert resolved.options["hifloat8"]["act_quant"] == "static"
+
+
 def test_src_directory_uses_strict_lf_line_endings():
     src_dir = REPO_ROOT / "xinfer" / "ops" / "backends" / "ascend" / "src"
     targets = [
@@ -196,8 +253,8 @@ def test_optable_wrapped_forwards_attached_subops():
         return x
 
     sub_names = (
-        "split", "kvcache_prefill", "kvcache_action_05", "kvcache_nano", "kvcache_nano_hf8",
-        "prefill_nano", "cube_prefill_causal", "cube_action_splitkv", "quant_prompt_kv_nano",
+        "split", "kvcache_bias_rope", "kvcache_norm_rope", "kvcache_norm_rope_hf8",
+        "prefill_norm_rope_hf8", "cube_prefill_causal", "cube_action_splitkv", "quant_prompt_kv",
         "for_gemm", "add_quant", "fused_keep_quant", "gdn_quant_out",
     )
     for name in sub_names:

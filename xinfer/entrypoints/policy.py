@@ -94,6 +94,12 @@ class Policy:
         model_cls = get_model_class(model)
         model_options = apply_image_preprocess_device(
             {**model_options, "image_preprocess_device": image_preprocess_device}, self.platform)
+        if "quantization_config" in model_options and "quantization" not in model_options:
+            from xinfer.models.layers.quantization.hifloat8 import load_quantization_config
+
+            cfg = load_quantization_config(checkpoint, model_options["quantization_config"])
+            if cfg is not None and isinstance(cfg.get("quant_method"), str):
+                model_options["quantization"] = cfg["quant_method"]
         with ops.use_ops(self.op_table):
             self.model = model_cls.from_checkpoint(
                 checkpoint, device=self.platform.device, ops=self.op_table, **model_options

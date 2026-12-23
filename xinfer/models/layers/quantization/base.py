@@ -251,7 +251,7 @@ def quant_config(value, presets: Mapping[str, QuantConfig]) -> QuantConfig:
 
 METHODS: dict[str, type] = {"bf16": Unquantized}
 # Modules imported on first use of their methods; they add themselves to METHODS.
-_MODULES = {"mxfp8": "mxfp8", "nvfp4": "nvfp4", "nvfp4_mse": "nvfp4"}
+_MODULES = {"mxfp8": "mxfp8", "nvfp4": "nvfp4", "nvfp4_mse": "nvfp4", "hifloat8": "hifloat8"}
 
 
 def make_method(name: str, config: QuantConfig | None = None) -> QuantMethod:

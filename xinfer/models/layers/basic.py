@@ -11,6 +11,7 @@ import torch
 from torch import nn
 
 from xinfer.ops import active_ops
+from xinfer.ops.reference import hifloat8 as hifloat8_ref
 from xinfer.models.layers.quantization import GatedLayout, QKVLayout, active_quant, make_method
 from xinfer.models.layers.quantization.nvfp4 import global_scale
 
@@ -37,15 +38,28 @@ class ParamGroup(nn.Module):
         if start != weight.shape[0]:
             raise ValueError(f"split_rows: {name} has {weight.shape[0]} rows, the parts {start}")
 
-    def quantize(self, quant: str, ops, *names: str) -> None:
+    def quantize(self, quant: str, ops, *names: str, granularity: str = "per_tensor",
+                 mode: str = "amax", allow_cpu: bool = False) -> None:
         """Replace the loaded BF16 ``[N, K]`` weights ``names`` by their ``quant`` form (``quantized``): MXFP8
-        ``(q, scales)`` (1x128 scales along K), or NVFP4 ``(q, scales, global_scale)``, the global scale
-        ``amax / (448 · 6)`` with MSE block scales (``"nvfp4_mse"``), else 1."""
+        ``(q, scales)`` (1x128 scales along K), HiFloat8 ``(q, scales)`` (per-tensor ``[1]`` or per-channel ``[N]``),
+        or NVFP4 ``(q, scales, global_scale)``, the global scale ``amax / (448 · 6)`` with MSE block scales
+        (``"nvfp4_mse"``), else 1."""
         for name in names:
+            if getattr(self, name, None) is None and hasattr(self, f"{name}_q"):
+                continue
             weight = getattr(self, name)
             delattr(self, name)
             if quant == "mxfp8":
                 q, scales = ops.mxfp8_quantize(weight)
+            elif quant == "hifloat8":
+                if weight.device.type != "npu" and not (weight.device.type == "cpu" and allow_cpu):
+                    raise RuntimeError(
+                        f"HiFloat8 quantization is Ascend-exclusive and requires an NPU device, got {weight.device}"
+                    )
+                if mode == "mse":
+                    q, scales = hifloat8_ref.quantize_weight(weight, mode="mse", granularity=granularity)
+                else:
+                    q, scales = ops.hifloat8_quantize(weight, per_tensor=(granularity == "per_tensor"))
             else:
                 mse = quant == "nvfp4_mse"
                 scale = global_scale(weight) if mse else 1.0

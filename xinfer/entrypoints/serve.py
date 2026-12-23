@@ -246,6 +246,12 @@ def main(argv=None) -> None:
     # The views are decoded and resized in the frontends unless the model options say "gpu" (bitwise as the
     # reference services).
     model_options = apply_image_preprocess_device(json.loads(args.model_options), platform, default="cpu")
+    if "quantization_config" in model_options and "quantization" not in model_options:
+        from xinfer.models.layers.quantization.hifloat8 import load_quantization_config
+
+        cfg = load_quantization_config(args.checkpoint, model_options["quantization_config"])
+        if cfg is not None and isinstance(cfg.get("quant_method"), str):
+            model_options["quantization"] = cfg["quant_method"]
     ops.registry.load_plugins()
     table = ops.registry.build_table(platform, backends=_op_backends(args.op_backends),
                                      reference_only=args.reference_ops)
@@ -259,7 +265,7 @@ def main(argv=None) -> None:
         max_running_requests=args.max_running_requests, max_queued_requests=args.max_queued_requests,
         per_robot_inflight=args.per_robot_inflight, cudagraphs=False if args.enforce_eager else None,
         frontends=args.frontends, frontend_workers=args.frontend_workers, shm_buffers=args.shm_buffers)
-    quantization = model_options.get("quantization", "bf16")
+    quantization = getattr(model, "quantization", model_options.get("quantization", "bf16"))
     tuned = {"auto": True, "none": None}[args.tuned] if args.tuned in ("auto", "none") else load_tuned(args.tuned)
     resolved = resolve(model, platform, model_name=args.model,
                        quantization=quantization if isinstance(quantization, str) else None,

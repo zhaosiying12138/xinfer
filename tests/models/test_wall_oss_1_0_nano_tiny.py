@@ -6,6 +6,9 @@ returns its pinned rows unchanged, uncommanded dimensions move to the normalized
 padding gives, and the stages are deterministic. The optimized compositions stay close to the reference.
 """
 
+import json
+from pathlib import Path
+
 import numpy as np
 import pytest
 import torch
@@ -13,6 +16,7 @@ from safetensors.torch import save_file
 
 from xinfer import ops
 from xinfer.models.interface import PreparedRequest, StageBatch
+from xinfer.ops.reference import hifloat8 as ref_hf8
 from xinfer.platforms import resolve_platform
 
 from wall_oss_1_0_nano_checkpoint import D, H, write_checkpoint
@@ -348,3 +352,291 @@ def test_prefill_with_as_many_tokens_as_kv_heads():
         model(h, cos, sin, cache, torch.ones(2))
     assert torch.equal(cache[0, 0], k.transpose(1, 2))
     assert torch.equal(cache[0, 1], v.transpose(1, 2))
+
+
+@pytest.mark.parametrize("device_arg,quant", [
+    ("cpu", "hifloat8"),
+    ("cuda", "hifloat8"),
+    ("rpu", "hifloat8"),
+    ("cpu", {"groups": {"vision": "hifloat8", "prefill": "hifloat8", "action": "hifloat8"}}),
+])
+def test_hifloat8_non_npu_rejected(tiny, device_arg, quant):
+    with pytest.raises(ValueError, match="Ascend-exclusive|quantization"):
+        type(tiny).from_checkpoint(tiny.checkpoint, device=device_arg, quantization=quant)
+
+
+@pytest.mark.parametrize("quantize_attention,quantize_gdn,quantize_alpha_beta,quantize_action_head", [
+    (False, False, False, False),
+    (True, True, True, True),
+])
+def test_hifloat8_tiny_optimized_and_reference(
+    tiny, quantize_attention, quantize_gdn, quantize_alpha_beta, quantize_action_head
+):
+    from xinfer.models.wall_oss_1_0_nano.model import WallOSS10Nano
+
+    table = ops.registry.build_table(resolve_platform("cpu"))
+    quant = {
+        "groups": {"vision": "hifloat8", "prefill": "hifloat8", "action": "hifloat8"},
+        "options": {
+            "hifloat8": {
+                "granularity": "per_tensor",
+                "quantize_attention": quantize_attention,
+                "quantize_gdn": quantize_gdn,
+                "quantize_alpha_beta": quantize_alpha_beta,
+                "quantize_action_head": quantize_action_head,
+                "allow_cpu": True,
+            }
+        },
+    }
+    with ops.use_ops(table):
+        opt = WallOSS10Nano.from_checkpoint(tiny.checkpoint, device="cpu", quantization=quant)
+        ref = WallOSS10Nano.from_checkpoint(
+            tiny.checkpoint, device="cpu", numerics="reference", quantization="hifloat8"
+        )
+
+    assert opt.quantization == "hifloat8" and ref.quantization == "hifloat8"
+    assert opt.load_report.unused_keys == ()
+    assert opt.vision.quant == "hifloat8" and opt.prefill_stack.quant == "hifloat8" and opt.action.quant == "hifloat8"
+    assert opt.action.layers[0].down_t_scales.shape == (1,)
+
+    inputs_opt = _inputs(opt)
+    out_opt = _sample(opt, inputs_opt)
+    out_ref = _sample(ref, _inputs(ref))
+    assert out_opt.shape == (1, H, D) and torch.isfinite(out_opt).all()
+    assert out_ref.shape == (1, H, D) and torch.isfinite(out_ref).all()
+    assert torch.equal(out_opt, _sample(opt, _inputs(opt)))
+
+    # Compare against BF16 reference stage-by-stage
+    def relative(a, b):
+        return float((a.float() - b.float()).norm() / b.float().norm())
+
+    base_inputs = _inputs(tiny)
+    with torch.no_grad():
+        img_bf16 = _run(tiny, "vision", base_inputs)["image_embeds"]
+        assert relative(_run(opt, "vision", base_inputs)["image_embeds"], img_bf16) < 0.25
+        base_inputs["image_embeds"] = img_bf16
+        kv_bf16 = _run(tiny, "prefill", base_inputs)["prompt_kv"]
+        assert relative(_run(opt, "prefill", base_inputs)["prompt_kv"], kv_bf16) < 0.35
+        base_inputs["prompt_kv"] = kv_bf16
+        act_bf16 = _run(tiny, "action", base_inputs)["predict_action_norm"]
+        assert relative(_run(opt, "action", base_inputs)["predict_action_norm"], act_bf16) < 0.15
+
+
+def test_hifloat8_prequantized_checkpoint_and_policy_forwarding(tmp_path, tiny, monkeypatch):
+    from safetensors.torch import save_file
+    from xinfer.loader import SafetensorsCheckpoint
+    from xinfer.models.wall_oss_1_0_nano.model import WallOSS10Nano
+    from xinfer.entrypoints.policy import Policy
+
+    # Copy checkpoint config/tokenizer files into tmp_path
+    ckpt_dir = tmp_path / "hf8_ckpt"
+    ckpt_dir.mkdir()
+    for p in Path(tiny.checkpoint).iterdir():
+        if p.is_file() and p.name != "model.safetensors":
+            (ckpt_dir / p.name).write_bytes(p.read_bytes())
+
+    raw = SafetensorsCheckpoint(tiny.checkpoint)
+    tensors = {}
+    quantized_keys = []
+    # Export all 2D weight tensors in model.safetensors as per-tensor HiFloat8 (except embed_tokens)
+    for k in raw.keys():
+        t = raw.get(k)
+        skip = (
+            "embed_tokens" in k
+            or "pos_embed" in k
+            or "action_processor." in k
+            or "patch_embed" in k
+            or "layernorm_action" in k
+            or "norm_action" in k
+        )
+        if t.ndim == 2 and k.endswith(".weight") and not skip:
+            q, s = ref_hf8.quantize_weight(t.to(torch.bfloat16), granularity="per_tensor")
+            tensors[f"{k}.weight_q"] = q
+            tensors[f"{k}.weight_scale"] = s
+            quantized_keys.append(k)
+        else:
+            tensors[k] = t
+    save_file(tensors, str(ckpt_dir / "model.safetensors"))
+    qcfg = {
+        "schema_version": 1,
+        "quant_method": "hifloat8",
+        "calibration_method": "direct_convert",
+        "granularity": "per_tensor",
+        "act_quant": "dynamic_per_token",
+        "weight_scale_mode": "per_tensor",
+        "groups": {"vision": "hifloat8", "prefill": "hifloat8", "action": "hifloat8"},
+        "quantized_keys": quantized_keys,
+    }
+    (ckpt_dir / "quantization_config.json").write_text(json.dumps(qcfg), encoding="utf-8")
+
+    table = ops.registry.build_table(resolve_platform("cpu"))
+    with ops.use_ops(table):
+        model = WallOSS10Nano.from_checkpoint(
+            ckpt_dir,
+            device="cpu",
+            quantization={"groups": {"vision": "hifloat8", "prefill": "hifloat8", "action": "hifloat8"},
+                          "options": {"hifloat8": {"allow_cpu": True}}},
+        )
+    assert model.quantization == "hifloat8"
+    assert model.load_report.unused_keys == ()
+    assert model.action.layers[0].down_t_q.shape[0] == model.config.model.action_hidden_size
+    assert model.action.layers[0].down_t_scales.shape == (1,)
+    out = _sample(model, _inputs(model))
+    assert out.shape == (1, H, D) and torch.isfinite(out).all()
+
+    class _DummyProc:
+        def close(self):
+            pass
+
+        def __call__(self, *args, **kwargs):
+            return {}
+
+    monkeypatch.setattr(WallOSS10Nano, "input_processor", lambda self: _DummyProc())
+    monkeypatch.setattr(WallOSS10Nano, "output_processor", lambda self: _DummyProc())
+    policy = Policy(
+        "wall-oss-1.0-nano",
+        str(ckpt_dir),
+        device="cpu",
+        quantization_config=str(ckpt_dir / "quantization_config.json"),
+        numerics="reference",
+    )
+    try:
+        assert policy.model.quantization == "hifloat8"
+        assert isinstance(policy.model.quantization, str)
+    finally:
+        policy.engine.shutdown()
+
+
+def test_hifloat8_layer_granularities_static_action_head_and_qkvz_scale_lookup(tiny, monkeypatch):
+    from xinfer.models.layers.quantization.hifloat8 import HiFloat8
+    from xinfer.models.wall_oss_1_0_nano.model import WallOSS10Nano
+
+    table = ops.registry.build_table(resolve_platform("cpu"))
+    overrides = {
+        "vision.blocks.0.proj_weight": {"activation": "per_token", "weight": "per_channel"},
+        "prefill_stack.layers.1.o": {"activation": "per_token"},
+        "action.layers.0.down_t": {"activation": "per_token"},
+        "action.flow_head.proj_back": {"activation": "per_token"},
+    }
+    quant = {
+        "groups": {"vision": "hifloat8", "prefill": "hifloat8", "action": "hifloat8"},
+        "options": {
+            "hifloat8": {
+                "granularity": "per_tensor",
+                "quantize_action_head": True,
+                "layer_granularities": overrides,
+                "allow_cpu": True,
+            }
+        },
+    }
+    with ops.use_ops(table):
+        opt = WallOSS10Nano.from_checkpoint(tiny.checkpoint, device="cpu", quantization=quant)
+
+    # Weight granularity override applied cleanly
+    assert opt.vision.blocks[0].proj_weight_scales.shape[0] > 1
+    assert opt.vision.blocks[0].fc1_weight_scales.shape == (1,)
+
+    # Spy on hifloat8_quantize per_tensor flags during runtime forward across all 3 stages
+    seen_pt = []
+    orig_q = table.hifloat8_quantize
+
+    def tracked_quantize(x, *, scale=None, per_tensor=False):
+        seen_pt.append((tuple(x.shape), bool(per_tensor)))
+        return orig_q(x, scale=scale, per_tensor=per_tensor)
+
+    monkeypatch.setattr(table, "hifloat8_quantize", tracked_quantize)
+    with ops.use_ops(table):
+        out = _sample(opt, _inputs(opt))
+    assert out.shape == (1, H, D) and torch.isfinite(out).all()
+    assert any(not pt for _, pt in seen_pt)
+    assert any(pt for _, pt in seen_pt)
+
+    # qkv_z vs qkv_zba static act_scale cross-fallback with quantize_alpha_beta=False
+    opt.prefill_stack.act_quant = "static"
+    layer0 = opt.prefill_stack.layers[0]
+    s_qkvz = torch.tensor([0.25], dtype=torch.float32)
+    layer0.register_buffer("qkv_zba_act_scale", s_qkvz, persistent=False)
+    kw_qkvz = opt.prefill_stack._scale_kw(layer0, "qkv_z", layer_prefix="prefill_stack.layers.0.qkv_z")
+    assert kw_qkvz["scale"] is s_qkvz and kw_qkvz["per_tensor"] is True
+    delattr(layer0, "qkv_zba_act_scale")
+    layer0.register_buffer("qkv_z_act_scale", s_qkvz, persistent=False)
+    kw_zba = opt.prefill_stack._scale_kw(layer0, "qkv_zba", layer_prefix="prefill_stack.layers.0.qkv_zba")
+    assert kw_zba["scale"] is s_qkvz
+
+    # OptimizedAction static act_scale check on quantize_action_head
+    opt.action.act_quant = "static"
+    with pytest.raises(ValueError, match="w1_act_scale"):
+        opt.action._scale_kw(opt.action, "w1", layer_prefix="action.flow_head.w1")
+    for lyr in opt.action.layers:
+        for attr in ("qkv", "o_t", "gate_up", "down_t"):
+            if hasattr(lyr, f"{attr}_q"):
+                lyr.register_buffer(f"{attr}_act_scale", torch.tensor([0.25], dtype=torch.float32), persistent=False)
+    s_w1 = torch.tensor([0.25], dtype=torch.float32)
+    s_pb = torch.tensor([0.125], dtype=torch.float32)
+    opt.action.register_buffer("w1_act_scale", s_w1, persistent=False)
+    opt.action.register_buffer("proj_back_act_scale", s_pb, persistent=False)
+    seen_action_calls = []
+
+    orig_gated_q = table.hifloat8_gated_residual_modulated_rms_norm_quantize
+
+    def track_action_q(x, *, scale=None, per_tensor=False):
+        seen_action_calls.append((tuple(x.shape), scale, bool(per_tensor)))
+        return orig_q(x, scale=scale, per_tensor=per_tensor)
+
+    def track_action_gated_q(residual, branch, branch_gate, modulation, eps, *,
+                             pinned_modulation=None, pinned_rows=None, scale=None, per_tensor=False):
+        seen_action_calls.append((tuple(residual.reshape(-1, residual.shape[-1]).shape), scale, bool(per_tensor)))
+        return orig_gated_q(
+            residual, branch, branch_gate, modulation, eps,
+            pinned_modulation=pinned_modulation, pinned_rows=pinned_rows, scale=scale, per_tensor=per_tensor,
+        )
+
+    monkeypatch.setattr(table, "hifloat8_quantize", track_action_q)
+    monkeypatch.setattr(table, "hifloat8_gated_residual_modulated_rms_norm_quantize", track_action_gated_q)
+    act_inputs = _inputs(opt)
+    mcfg = opt.config.model
+    act_inputs["prompt_kv"] = torch.zeros(
+        len(mcfg.full_attention_layers), 2, 1, mcfg.num_key_value_heads,
+        act_inputs["action_mask"].shape[-1] - H, mcfg.head_dim, dtype=torch.bfloat16,
+    )
+    with ops.use_ops(table):
+        act_out = _run(opt, "action", act_inputs)["predict_action_norm"]
+    assert torch.isfinite(act_out).all()
+    assert any(s is s_w1 and pt for _, s, pt in seen_action_calls)
+    assert any(s is s_pb and not pt for _, s, pt in seen_action_calls)
+
+    # _StageQuant-compatible HiFloat8 methods honor per_tensor, static act_scale, and layer_granularities
+    with ops.use_ops(table):
+        s_tok = torch.tensor([0.25], dtype=torch.float32)
+        method_static = HiFloat8(
+            granularity="per_tensor",
+            act_quant="static",
+            act_scales={
+                "vision.blocks.0.attn.qkv": s_tok,
+                "vision.blocks.0.norm1": s_tok,
+            },
+            allow_cpu=True,
+        )
+        w = torch.randn(64, 64, dtype=torch.bfloat16)
+        wq, ws = method_static.quantize_weight(w, prefix="vision.blocks.0.attn.qkv")
+        assert ws.shape == (1,)
+        x = torch.randn(4, 64, dtype=torch.bfloat16)
+        aq, as_ = method_static.quantize_activation(x, prefix="vision.blocks.0.attn.qkv")
+        assert torch.equal(as_, s_tok)
+        nw = torch.ones(64, dtype=torch.bfloat16)
+        _, n_s = method_static.rmsnorm_quantize(x, nw, 1e-6, prefix="vision.blocks.0.norm1")
+        assert torch.equal(n_s, s_tok)
+        y = method_static.gemm_epilogue((aq, as_), (wq, ws), prefix="vision.blocks.0.attn.qkv")
+        assert y.shape == (4, 64) and torch.isfinite(y).all()
+
+        method_dyn = HiFloat8(
+            granularity="per_tensor",
+            act_quant="dynamic",
+            layer_granularities={"vision.blocks.0.attn.proj": {"activation": "per_token"}},
+            allow_cpu=True,
+        )
+        _, as_pt = method_dyn.quantize_activation(x, prefix="vision.blocks.0.attn.qkv")
+        assert as_pt.shape == (1,)
+        _, as_tok = method_dyn.quantize_activation(x, prefix="vision.blocks.0.attn.proj")
+        assert as_tok.shape == (4,)
+

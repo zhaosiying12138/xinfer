@@ -525,7 +525,8 @@ def test_hf_layout_pads_vit_mlp_and_broadcasts_1d_and_embedded_normalizers(tmp_p
 
 
 @pytest.mark.parametrize("device,quant", [
-    ("cuda", "mxfp8"), ("rpu", "mxfp8"), ("cpu", "mxfp8"),
+    ("cuda", "mxfp8"), ("cuda:0", "hifloat8"), ("rpu", "mxfp8"), ("rpu:0", "hifloat8"),
+    ("cpu", "mxfp8"), ("cpu", "hifloat8"),
 ])
 def test_quantization_is_strictly_gated_to_ascend(tiny, device, quant):
     from xinfer.models.wall_oss_0_5.model import WallOSS05
@@ -734,3 +735,123 @@ def test_wall_oss_1_0_nano_hf_assets_processor_and_embedded_normalizer_fallback(
     loaded_tok = load_tokenizer(tmp_path, cfg)
     assert loaded_tok.token_to_id("<|propri|>") == PROPRI_TOKEN_ID
 
+
+def test_hifloat8_per_tensor_default_attention_action_head_and_granularities(tiny):
+    from xinfer.models.layers.quantization import QuantConfig
+    from xinfer.models.wall_oss_0_5.model import WallOSS05
+    from xinfer.models.wall_oss_0_5.optimized import resolve_quant_config
+
+    for bad_dev in ("cuda", "cuda:0", "rpu", "cpu"):
+        with pytest.raises(ValueError, match="Ascend"):
+            resolve_quant_config("hifloat8", device=bad_dev)
+
+    platform = resolve_platform("cpu")
+    table = ops.registry.build_table(platform)
+    qcfg = QuantConfig(
+        groups={"vision.blocks": "hifloat8", "vision.merger": "hifloat8", "prefill": "hifloat8", "action": "hifloat8"},
+        options={
+            "hifloat8": {
+                "allow_cpu": True,
+                "quantize_attention": True,
+                "quantize_action_head": True,
+                "layer_granularities": {
+                    "prefill.layers.0.qkv": {"weight": "per_channel", "activation": "per_token"},
+                },
+            }
+        },
+    )
+    with ops.use_ops(table):
+        hf8_model = WallOSS05.from_checkpoint(
+            tiny.root, device="cpu", processing={"prompt_bucket": 0}, quantization=qcfg
+        )
+
+    assert hf8_model.quantization == "hifloat8"
+    assert hf8_model.quant_config.options["hifloat8"]["granularity"] == "per_tensor"
+    assert hf8_model.quant_config.options["hifloat8"]["weight_scale_mode"] == "amax"
+    assert hf8_model.quant_config.options["hifloat8"]["act_quant"] == "dynamic"
+    # Per-tensor default on normal layers, selective per-channel override on prefill.layers.0.qkv.
+    assert hf8_model.vision.blocks[0].qkv_weight_scales.numel() == 1
+    assert hf8_model.prefill_stack.layers[0].qkv_scales.numel() > 1
+    assert hf8_model.prefill_stack.layers[1].qkv_scales.numel() == 1
+    assert hf8_model.action.layers[0].o_scales.numel() == 1
+    assert hasattr(hf8_model.action, "w1_q") and hasattr(hf8_model.action, "proj_back_q")
+
+    stages = hf8_model.capabilities().stage_ops
+    assert "hifloat8_varlen_attention" in stages["vision"]
+    assert "hifloat8_causal_attention" in stages["prefill"]
+    assert "hifloat8_rms_norm_quantize" in stages["prefill"]
+    assert "hifloat8_prefix_kvcache_attention" in stages["action"]
+
+    req = _request(tiny, delay=3, rtc_rows=15, seed=4)
+    out_ref = Engine(tiny, platform).run(req)["predict_action"]
+    out_hf8 = Engine(hf8_model, platform).run(req)["predict_action"]
+    assert torch.isfinite(out_hf8).all()
+    assert float((out_ref - out_hf8).norm() / out_ref.norm()) < 0.15
+
+
+def test_hifloat8_quantization_config_and_prequantized_static_checkpoint(tiny, tmp_path):
+    from safetensors.torch import load_file
+    from xinfer.models.layers.quantization import QuantConfig
+    from xinfer.models.wall_oss_0_5.model import WallOSS05
+    from xinfer.ops.reference import hifloat8 as hf8_ref
+
+    for fname in ("config.json", "config.yml", "normalizer_action.pth"):
+        src = tiny.root / fname
+        if fname.endswith(".pth"):
+            (tmp_path / fname).write_bytes(src.read_bytes())
+        else:
+            (tmp_path / fname).write_text(src.read_text())
+
+    raw = load_file(str(tiny.root / "model.safetensors"))
+    preq = {}
+    for k, t in raw.items():
+        if (
+            k.endswith(".weight")
+            and t.ndim == 2
+            and k != "model.embed_tokens.weight"
+            and k != "visual.patch_embed.proj.weight"
+            and not k.startswith("action_preprocessor.")
+        ):
+            q, s = hf8_ref.quantize_weight(t.to(torch.bfloat16), mode="amax", granularity="per_tensor")
+            preq[f"{k}.weight_q"] = q
+            preq[f"{k}.weight_scale"] = s
+            preq[f"{k}.act_scale"] = torch.tensor([0.1], dtype=torch.float32)
+        else:
+            preq[k] = t
+    save_file(preq, str(tmp_path / "model.safetensors"))
+    qcfg_json = {
+        "quant_method": "hifloat8",
+        "granularity": "per_tensor",
+        "weight_scale_mode": "amax",
+        "act_quant": "static",
+        "quantize_attention": False,
+        "quantize_action_head": False,
+        "groups": {
+            "vision.blocks": "hifloat8",
+            "vision.merger": "hifloat8",
+            "prefill": "hifloat8",
+            "action": "hifloat8",
+        },
+    }
+    (tmp_path / "quantization_config.json").write_text(json.dumps(qcfg_json))
+
+    platform = resolve_platform("cpu")
+    table = ops.registry.build_table(platform)
+    user_q = QuantConfig(
+        groups={"vision.blocks": "hifloat8", "vision.merger": "hifloat8", "prefill": "hifloat8", "action": "hifloat8"},
+        options={"hifloat8": {"allow_cpu": True}},
+    )
+    with ops.use_ops(table):
+        model = WallOSS05.from_checkpoint(
+            tmp_path,
+            device="cpu",
+            processing={"prompt_bucket": 0},
+            quantization=user_q,
+        )
+    assert model.load_report.unused_keys == ()
+    assert model.quantization == "hifloat8"
+    assert model.quant_config.options["hifloat8"]["act_quant"] == "static"
+    assert hasattr(model.action.layers[0], "o_q") and not hasattr(model.action.layers[0], "o_t_q")
+    assert hasattr(model.action.layers[0], "o_act_scale")
+    out = Engine(model, platform).run(_request(tiny, delay=3, rtc_rows=15, seed=5))["predict_action"]
+    assert out.shape == (1, H, D) and torch.isfinite(out).all()
