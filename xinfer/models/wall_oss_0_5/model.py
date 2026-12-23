@@ -31,6 +31,7 @@ from torch import nn
 from xinfer.models.layers.basic import Linear, RMSNorm
 from xinfer.models.layers.decoder import DecoderLayer
 from xinfer.models.layers.image_pack import ImagePack
+from xinfer.models.layers.quantization import QuantConfig
 from xinfer.models.layers.rotary import MRope, inverse_frequencies, mrope_cos_sin
 from xinfer.models.layers.vision.qwen2_5_vit import VisionTower, VisionTowerConfig
 from xinfer.loader import SafetensorsCheckpoint, Source, load_mapped
@@ -47,10 +48,18 @@ from xinfer.models.interface import (
 )
 from xinfer.models.processing import view_inputs
 from xinfer.models.wall_oss_0_5.config import WallOSS05Config
-from xinfer.models.wall_oss_0_5.optimized import (OPTIMIZED_STAGE_OPS, OptimizedAction, OptimizedPrefill,
-                                              OptimizedVision, compact_rope, optimized_weight_mapping)
-from xinfer.models.wall_oss_0_5.processing import pad_prompt
-from xinfer.ops import active_ops
+from xinfer.models.wall_oss_0_5.optimized import (
+    OptimizedAction,
+    OptimizedPrefill,
+    OptimizedVision,
+    compact_rope,
+    optimized_weight_mapping,
+    pad_vit_down,
+    pad_vit_gate_up,
+    resolve_quant_config,
+)
+from xinfer.models.wall_oss_0_5.processing import load_wall_oss_0_5_normalizer_tensors, pad_prompt
+from xinfer.ops import active_ops, use_ops
 
 DTYPE = torch.bfloat16
 
@@ -205,13 +214,15 @@ class WallOSS05(VLAModel, nn.Module):
     }
 
     def __init__(self, config: WallOSS05Config, checkpoint: Path, *, embedding_rows: int, processing=None,
-                 numerics: str = "optimized"):
+                 numerics: str = "optimized", quant: QuantConfig | None = None):
         nn.Module.__init__(self)
         if numerics not in NUMERICS:
             raise ValueError(f"numerics must be one of {NUMERICS}, got {numerics!r}")
         self.numerics = numerics
         self.config = config
         self.checkpoint = Path(checkpoint)
+        self.quant_config = quant or QuantConfig()
+        self._op_table = active_ops()
         from xinfer.models.wall_oss_0_5.image_processing import pixel_lookup_table
         from xinfer.models.wall_oss_0_5.processing import processing_config
 
@@ -227,10 +238,10 @@ class WallOSS05(VLAModel, nn.Module):
         self.register_buffer("action_min", torch.empty(0), persistent=False)
         self.register_buffer("action_delta", torch.empty(0), persistent=False)
         if numerics == "optimized":
-            self.vision = OptimizedVision(vision_config(config))
-            self.prefill_stack = OptimizedPrefill(config)
+            self.vision = OptimizedVision(vision_config(config), quant=self.quant_config)
+            self.prefill_stack = OptimizedPrefill(config, quant=self.quant_config)
             self.action_head = ActionHead(self.action_dim, config.experts[1].hidden_size)
-            self.action = OptimizedAction(config, self.action_head)
+            self.action = OptimizedAction(config, self.action_head, quant=self.quant_config)
             return
         self.vision = VisionTower(vision_config(config))
         self.rope = MRope(config.mrope_section)
@@ -251,42 +262,56 @@ class WallOSS05(VLAModel, nn.Module):
     # ------------------------------------------------------------------ load
     @classmethod
     def from_checkpoint(cls, path, *, device, ops=None, processing=None, norm_key="ex_normal", quantization=None,
-                        numerics="optimized"):
+                        numerics="optimized", **_ignored):
         """Load a checkpoint: the weights through the composition's weight mapping and the action normalizer.
 
         Args:
             path: Checkpoint directory with ``config.json``, ``config.yml``, the safetensors weights and
-                ``normalizer_action.pth``.
-            device: Target device, e.g. ``"cuda"`` or ``"cpu"``.
+                ``normalizer_action.pth`` (or embedded ``action_preprocessor.normalizer_*`` tensors).
+            device: Target device, e.g. ``"npu:1"``, ``"cuda"`` or ``"cpu"``.
             ops: The caller's op table. Not read here: the layers bind the table active through
                 ``xinfer.ops.use_ops`` when the model is built, so callers build inside that context.
             processing: ``ProcessingConfig``, dict or ``None`` for the input processor.
             norm_key: Key suffix of the action statistics (``min.<key>``, ``delta.<key>``).
-            quantization: ``None`` or ``"bf16"`` (the only precision).
-            numerics: ``"optimized"`` (the CUDA backend's kernels, ``xinfer/models/wall_oss_0_5/optimized.py``) or
-                ``"reference"`` (the Wall-X eager model).
+            quantization: ``None`` or ``"bf16"`` (or ``"mxfp8"`` / ``QuantConfig`` on Ascend NPU).
+            numerics: ``"optimized"`` or ``"reference"``.
 
         Returns:
             The model on ``device`` in eval mode, with ``load_report`` set.
 
         Raises:
-            ValueError: Another quantization or an unknown ``numerics``, or an action normalizer that is not
-                ``[action_horizon, action_dim]``.
+            ValueError: Unsupported quantization/device combination, unknown ``numerics``, or an action normalizer
+                that does not match ``[action_horizon, action_dim]`` or ``[action_dim]``.
         """
-        if quantization not in (None, "bf16"):
-            raise ValueError(f"WALL-OSS-0.5 runs in BF16; quantization {quantization!r} is not supported")
+        quant = resolve_quant_config(quantization, device=device, numerics=numerics)
         config = WallOSS05Config.load(path)
         checkpoint = SafetensorsCheckpoint(path)
         rows = checkpoint.shape("model.embed_tokens.weight")[0]
-        model = cls(config, Path(path), embedding_rows=rows, processing=processing, numerics=numerics)
+        model = cls(config, Path(path), embedding_rows=rows, processing=processing, numerics=numerics, quant=quant)
+        if isinstance(quantization, str):
+            model.quantization = quantization
         mapping = (optimized_weight_mapping if numerics == "optimized" else weight_mapping)(model)
-        model.load_report = load_mapped(model, mapping, checkpoint, device=device)
-        stats = torch.load(Path(path) / "normalizer_action.pth", map_location="cpu", weights_only=True)
-        model.action_min = stats[f"min.{norm_key}"].to(torch.float32)
-        model.action_delta = stats[f"delta.{norm_key}"].to(torch.float32)
-        if model.action_min.shape != (config.action_horizon, config.action_dim):
+        ignore_prefixes = (
+            ("action_preprocessor.normalizer_",)
+            if any(k.startswith("action_preprocessor.normalizer_") for k in checkpoint.keys())
+            else ()
+        )
+        model.load_report = load_mapped(model, mapping, checkpoint, device=device, ignore_prefixes=ignore_prefixes)
+        action_min, action_delta = load_wall_oss_0_5_normalizer_tensors(Path(path), "action", norm_key)
+        if action_min.shape == (config.action_dim,) and action_delta.shape == (config.action_dim,):
+            action_min = action_min.unsqueeze(0).expand(config.action_horizon, config.action_dim).contiguous()
+            action_delta = action_delta.unsqueeze(0).expand(config.action_horizon, config.action_dim).contiguous()
+        model.action_min = action_min
+        model.action_delta = action_delta
+        if (model.action_min.shape != (config.action_horizon, config.action_dim)
+                or model.action_delta.shape != (config.action_horizon, config.action_dim)):
             raise ValueError("action normalizer does not match the action horizon and dimension")
-        return model.to(device).eval()
+        model = model.to(device).eval()
+        if numerics == "optimized":
+            with use_ops(model._op_table):
+                for stage in (model.vision, model.prefill_stack, model.action):
+                    stage.quantize_weights()
+        return model
 
     # ------------------------------------------------------- model interface
     def capabilities(self) -> Capabilities:
@@ -298,7 +323,14 @@ class WallOSS05(VLAModel, nn.Module):
             ``1 .. config.rtc_max_delay``; and ``stage_ops``.
         """
         optimized = self.numerics == "optimized"
-        stage_ops = OPTIMIZED_STAGE_OPS if optimized else self.stage_ops
+        if optimized:
+            stage_ops = {
+                "vision": self.vision.stage_ops,
+                "prefill": self.prefill_stack.stage_ops,
+                "action": self.action.stage_ops,
+            }
+        else:
+            stage_ops = self.stage_ops
         return Capabilities(
             # Vision and prefill are written for one request (packed image rows,
             # per-request prompt length); the reference action stage takes batches of
@@ -619,14 +651,24 @@ def weight_mapping(model: WallOSS05) -> dict[str, Source]:
         "action_head.w3.weight": Source.one("action_preprocessor.w3.weight", fp32),
         "action_head.proj_back.weight": Source.one("action_preprocessor.action_proj_back.weight", fp32),
     }
+    mlp_w = tower_config.mlp_size
     for i in range(tower_config.depth):
         source, target = f"visual.blocks.{i}", f"vision.blocks.{i}"
         for checkpoint_name, module_name in (("norm1", "norm1"), ("norm2", "norm2")):
             mapping[f"{target}.{module_name}.weight"] = Source.one(f"{source}.{checkpoint_name}.weight", bf16)
-        for checkpoint_name, module_name in (("attn.qkv", "qkv"), ("attn.proj", "proj"),
-                                             ("mlp.gate_up_proj", "mlp.gate_up"), ("mlp.down_proj", "mlp.down")):
+        for checkpoint_name, module_name in (("attn.qkv", "qkv"), ("attn.proj", "proj")):
             mapping[f"{target}.{module_name}.weight"] = Source.one(f"{source}.{checkpoint_name}.weight", bf16)
             mapping[f"{target}.{module_name}.bias"] = Source.one(f"{source}.{checkpoint_name}.bias", bf16)
+        for part in ("weight", "bias"):
+            mapping[f"{target}.mlp.gate_up.{part}"] = Source(
+                (f"{source}.mlp.gate_up_proj.{part}",), bf16,
+                combine=lambda w, width=mlp_w: pad_vit_gate_up(w, width),
+            )
+        mapping[f"{target}.mlp.down.weight"] = Source(
+            (f"{source}.mlp.down_proj.weight",), bf16,
+            combine=lambda w, width=mlp_w: pad_vit_down(w, width),
+        )
+        mapping[f"{target}.mlp.down.bias"] = Source.one(f"{source}.mlp.down_proj.bias", bf16)
     norm_dtype = {0: fp32, 1: fp32}
     for i in range(model.config.num_hidden_layers):
         source = f"model.layers.{i}"

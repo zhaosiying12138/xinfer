@@ -29,7 +29,7 @@ def beta_decay(zba, A_log, dt_bias, tokens, hv, dv):
         return None
     if zba.device.type != "npu" or zba.dtype != torch.bfloat16:
         return None
-    if tokens <= 0 or hv <= 0 or dv <= 0:
+    if tokens <= 0 or hv <= 0 or dv < 0:
         return None
     if zba.dim() == 3:
         if zba.shape[0] != 1:

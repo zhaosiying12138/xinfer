@@ -233,7 +233,9 @@ class WallOSS05Config:
             dof_config=tuple((k, int(d)) for k, d in cy["dof_config"].items()),
             agent_pos_config=tuple((k, int(d)) for k, d in cy["agent_pos_config"].items()),
             resolution=dict(data.get("resolution") or {}),
-            use_state_string_representation=bool(cy.get("use_state_string_representation", False)),
+            use_state_string_representation=bool(
+                cy.get("use_state_string_representation", data.get("use_state_string_representation", False))
+            ),
             use_per_token_tau=bool(cy.get("use_per_token_tau", False)),
             rtc_rope_gap=int(cy.get("rtc_rope_gap", 0)),
             rtc_max_delay=int((cy.get("rtc_train") or {}).get("max_delay", 0)),

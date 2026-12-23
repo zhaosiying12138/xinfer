@@ -60,6 +60,7 @@ def load_mapped(
     checkpoint: SafetensorsCheckpoint,
     *,
     device: str,
+    ignore_prefixes: tuple[str, ...] = (),
 ) -> LoadReport:
     """Load ``checkpoint`` into ``module`` strictly, following ``mapping``.
 
@@ -115,7 +116,10 @@ def load_mapped(
         if tuple(value.shape) != tuple(target.shape):
             raise ValueError(f"{name}: checkpoint shape {tuple(value.shape)}, model {tuple(target.shape)}")
         _assign(module, name, value.to(device), parameter=isinstance(target, torch.nn.Parameter))
-    return LoadReport(loaded=len(mapping), unused_keys=tuple(sorted(available - used)))
+    unused = available - used
+    if ignore_prefixes:
+        unused = {k for k in unused if not k.startswith(ignore_prefixes)}
+    return LoadReport(loaded=len(mapping), unused_keys=tuple(sorted(unused)))
 
 
 def _assign(module: torch.nn.Module, dotted: str, value: torch.Tensor, *, parameter: bool) -> None:

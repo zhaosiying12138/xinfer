@@ -29,7 +29,7 @@ from xinfer.ops.backends.ascend._support import PLATFORMS, PRIORITY
 from xinfer.ops.layout.mxfp8 import BLOCK, SHARED_BLOCK, scale_elements, scale_offsets
 from xinfer.ops.reference import mxfp8 as reference
 from xinfer.ops.reference.gemm import ACTIVATIONS, rope_qk_heads
-from xinfer.ops.reference.norm import zero_centered_rms_norm
+from xinfer.ops.reference.norm import rms_norm as reference_rms_norm, zero_centered_rms_norm
 
 __all__ = ["MXFP8", "_AscendMxScale", "_pack_swizzle", "_unpack_swizzle"]
 
@@ -166,6 +166,8 @@ def rmsnorm_quantize(
     eps: float,
     *,
     residual: torch.Tensor | None = None,
+    zero_centered: bool = True,
+    share_scale_128: bool = True,
 ):
     k = x.shape[-1]
     if k % BLOCK:
@@ -174,8 +176,17 @@ def rmsnorm_quantize(
         raise ValueError(f"add_rmsnorm: residual {tuple(residual.shape)} does not match x {tuple(x.shape)}")
     rows = x.numel() // k if k else 0
     w_ok = weight.device == x.device and weight.numel() == k and weight.dtype in (torch.bfloat16, torch.float32)
-    # Non-residual: native npu_rms_norm with (1 + weight) FP32 gamma (~4 us) + general mx_quant (~5 us).
-    # No k % 1024 or MAX_K restriction here because _shared_quantize is general.
+
+    def _gamma_f32():
+        if zero_centered:
+            return _native.derived(
+                "mxfp8_zc_gamma_f32", weight, lambda: (1.0 + weight.float()).reshape(k).contiguous()
+            )
+        if weight.dtype == torch.float32 and weight.is_contiguous():
+            return weight.reshape(k)
+        return _native.derived("mxfp8_gamma_f32", weight, lambda: weight.float().reshape(k).contiguous())
+
+    # Non-residual: native npu_rms_norm with FP32 gamma (~4 us) + shared/per-32 quantize.
     if (
         residual is None
         and x.dtype == torch.bfloat16
@@ -186,14 +197,15 @@ def rmsnorm_quantize(
         and callable(getattr(torch_npu, "npu_rms_norm", None))
     ):
         x2 = x.reshape(rows, k).contiguous()
-        gamma = _native.derived("mxfp8_zc_gamma_f32", weight, lambda: (1.0 + weight.float()).reshape(k).contiguous())
-        normed = torch_npu.npu_rms_norm(x2, gamma, float(eps))[0]
+        normed = torch_npu.npu_rms_norm(x2, _gamma_f32(), float(eps))[0]
         if normed.dtype != torch.bfloat16:
             normed = normed.to(torch.bfloat16)
-        return _shared_quantize(normed)
-    # Residual path: fused zc_rmsnorm_mx_quant kernel (one launch produces sum, q and scales).
+        return _shared_quantize(normed) if share_scale_128 else quantize(normed, share_scale_128=False)
+    # Residual path (1x128 shared scales): fused zc_rmsnorm_mx_quant takes precomputed FP32 gamma (works for both
+    # standard and zero-centered RMSNorm!).
     if (
-        x.dtype == torch.bfloat16
+        share_scale_128
+        and x.dtype == torch.bfloat16
         and x.device.type == "npu"
         and residual is not None
         and 0 < rows
@@ -208,19 +220,19 @@ def rmsnorm_quantize(
         n_groups = (k + SHARED_BLOCK - 1) // SHARED_BLOCK
         s_raw = torch.empty((rows, n_groups, 4), dtype=torch.uint8, device=x.device)
         sum_out = torch.empty_like(x2)
-        gamma = _native.derived("mxfp8_zc_gamma_f32", weight, lambda: (1.0 + weight.float()).reshape(k).contiguous())
         eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
         inv_k_bits = struct.unpack("<I", struct.pack("<f", 1.0 / k))[0]
         if _launch(
             "zc_rmsnorm_mx_quant",
-            (q.view(torch.uint8), s_raw.view(torch.uint32), sum_out, x2, res2, gamma),
+            (q.view(torch.uint8), s_raw.view(torch.uint32), sum_out, x2, res2, _gamma_f32()),
             (eps_bits, inv_k_bits, rows, k, k, 1),
         ):
             return sum_out.view(x.shape), (q, _scales_from_raw(s_raw, rows, k))
-    # Reference-exact fallback (CPU, non-BF16 x, or k > MAX_K): unrounded FP32 stream, BF16 norm, MX quant.
+    # Reference-exact fallback (CPU, non-BF16 x, share_scale_128=False, or k > MAX_K).
     xf = x.float() if residual is None else (residual.float() + x.float())
-    normed = zero_centered_rms_norm(xf.reshape(-1, k), weight, eps).to(torch.bfloat16)
-    pair = quantize(normed)
+    norm_fn = zero_centered_rms_norm if zero_centered else reference_rms_norm
+    normed = norm_fn(xf.reshape(-1, k), weight, eps).to(torch.bfloat16)
+    pair = quantize(normed, share_scale_128=share_scale_128)
     return pair if residual is None else (xf.to(x.dtype).reshape(x.shape), pair)
 
 
@@ -277,9 +289,43 @@ def gemm_epilogue(x, weight, bias=None, *, activation=None, residual=None, row_m
     return y if residual is None else y + residual
 
 
-def gemm_glu_quantize(x, weight):
+def silu_mul_quantize(gate_up: torch.Tensor, *, share_scale_128: bool = True):
+    if gate_up.dtype not in (torch.bfloat16, torch.float32) or gate_up.ndim != 2 or gate_up.shape[1] % (2 * BLOCK):
+        raise ValueError("mxfp8_silu_mul_quantize: needs 2-D BF16/FP32 [M, 2K] with K a multiple of 32")
+    rows, cols = gate_up.shape
+    half = cols // 2
+    if share_scale_128:
+        if gate_up.device.type == "npu" and rows > 0 and half > 0:
+            gu_f32 = gate_up.contiguous() if gate_up.dtype == torch.float32 else gate_up.float().contiguous()
+            q = torch.empty((rows, half), dtype=torch.float8_e4m3fn, device=gate_up.device)
+            n_groups = (half + SHARED_BLOCK - 1) // SHARED_BLOCK
+            s_raw = torch.empty((rows, n_groups, 4), dtype=torch.uint8, device=gate_up.device)
+            if _launch("swiglu_mx_quant", (q.view(torch.uint8), s_raw.view(torch.uint32), gu_f32), (rows, half, cols)):
+                return q, _scales_from_raw(s_raw, rows, half)
+        gate, up = gate_up.float().chunk(2, dim=1)
+        return _shared_quantize(F.silu(gate) * up)
+    if (
+        gate_up.device.type == "npu"
+        and gate_up.dtype == torch.bfloat16
+        and callable(getattr(torch_npu, "npu_swiglu_mx_quant", None))
+    ):
+        q, mx_scale = torch_npu.npu_swiglu_mx_quant(
+            gate_up.contiguous(),
+            activate_dim=-1,
+            activate_left=True,
+            swiglu_mode=0,
+            dst_type=_E4M3_DTYPE,
+            round_mode="rint",
+            scale_alg=1,
+        )
+        return q, _wrap_scale(mx_scale, rows, half)
+    gate, up = gate_up.float().chunk(2, dim=1)
+    return quantize((F.silu(gate) * up).to(torch.bfloat16), share_scale_128=False)
+
+
+def gemm_glu_quantize(x, weight, bias=None):
     a_q, a_scales = x
-    gu = _mx_matmul(a_q, _unpack_swizzle(a_scales, *a_q.shape), *weight, output_dtype=torch.float32)
+    gu = _mx_matmul(a_q, _unpack_swizzle(a_scales, *a_q.shape), *weight, bias, output_dtype=torch.float32)
     rows, cols = gu.shape
     half = cols // 2
     if (

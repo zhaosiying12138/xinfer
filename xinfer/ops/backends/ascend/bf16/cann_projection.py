@@ -8,7 +8,7 @@ from threading import Lock
 import torch
 import torch.nn.functional as F
 from xinfer.ops.backends.ascend import _native
-from xinfer.ops.backends.ascend.core import CORE, _has_glu_finish
+from xinfer.ops.backends.ascend.core import CORE, _has_glu_finish, explicit_export
 from xinfer.ops.backends.ascend.bf16.rmsnorm import add_rmsnorm as _add_rmsnorm
 
 try:
@@ -142,8 +142,8 @@ class CannProjection:
     """
 
     def __init__(self):
-        self._query = getattr(CORE, "cann_mm_fp32_workspace_size", None)
-        self._launch = getattr(CORE, "cann_mm_fp32", None)
+        self._query = explicit_export("cann_mm_fp32_workspace_size")
+        self._launch = explicit_export("cann_mm_fp32")
         if not (callable(self._query) and callable(self._launch)):
             from xinfer.ops.backends.ascend import _cann_primitives
 
@@ -154,9 +154,9 @@ class CannProjection:
                     "nor the in-library ACLNN Mm core"
                 )
             self._query, self._launch = pair
-        self._glu_split_fp32_finish = getattr(CORE, "gemm_epilogue_glu", None)
-        self._glu_fp32_deferred = getattr(CORE, "gemm_glu_fp32_npu", None)
-        self._vision_rope_finish = getattr(CORE, "gemm_qkv_vision_rope_finish", None)
+        self._glu_split_fp32_finish = explicit_export("gemm_epilogue_glu")
+        self._glu_fp32_deferred = explicit_export("gemm_glu_fp32_npu")
+        self._vision_rope_finish = explicit_export("gemm_qkv_vision_rope_finish")
         self._buffers = {}
         self._lock = Lock()
 
