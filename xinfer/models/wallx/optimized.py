@@ -144,6 +144,10 @@ class OptimizedVision(_FormatStage):
         normed = norm(x, block.norm1_weight, block.norm1_bias, c.eps)
         if self.fmt is None:
             q, k, v = ops.qkv_rope_split(normed, block.qkv_weight, block.qkv_bias, cos, sin, heads, d)
+        elif self.fmt == "mxfp8" and x.device.type == "npu":
+            from xinfer.ops.backends.ascend.mxfp8_qkv_rope import qkv_rope_split
+
+            q, k, v = qkv_rope_split(normed, self._weight(block, "qkv_weight"), block.qkv_bias, cos, sin, heads, d)
         else:
             qkv = self._op("qkv_rope_epilogue")(normed, self._weight(block, "qkv_weight"), block.qkv_bias, cos, sin,
                                                 heads, d)

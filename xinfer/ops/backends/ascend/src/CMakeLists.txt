@@ -127,6 +127,7 @@ xinfer_aot_module(swiglu_mx_quant mxfp8.swiglu_quant swiglu_mx_quant)
 xinfer_aot_module(gelu_tanh_mx_quant mxfp8.gelu_tanh_quant gelu_tanh_mx_quant)
 xinfer_aot_module(zc_rmsnorm_mx_quant mxfp8.rms_norm_quant zc_rmsnorm_mx_quant)
 xinfer_aot_module(mask_mx_rows mxfp8.row_mask mask_mx_rows)
+xinfer_aot_module(qkv_rope_split mxfp8.qkv_rope_split qkv_rope_split_bf16)
 
 set(XINFER_TORCH_ROOT "" CACHE PATH "The venv site-packages root carrying torch/ and torch_npu/ for the static bridges")
 if(NOT XINFER_TORCH_ROOT)

@@ -58,6 +58,17 @@ void mx_quant_fp32(TensorView q, TensorView s, TensorView x, int64_t rows, int64
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(mx_quant_fp32, xinfer::aot::mxfp8_glue::mx_quant_fp32);
 
 extern "C" {
+int32_t xinfer_aot_qkv_rope_split_bf16_call(void*, void*, void*, void*, void*, int64_t, int64_t, int64_t, int64_t, int64_t, void* stream);
+const char* xinfer_aot_qkv_rope_split_bf16_get_last_error();
+}
+
+void qkv_rope_split_bf16(TensorView out, TensorView y, TensorView bias, TensorView cos, TensorView sin, int64_t rows, int64_t num_heads, int64_t head_dim, int64_t rot_half, int64_t has_bias) {
+  xinfer::aot::glue::Launch("qkv_rope_split_bf16", xinfer_aot_qkv_rope_split_bf16_call,
+                            xinfer_aot_qkv_rope_split_bf16_get_last_error, out, y, bias, cos, sin, rows, num_heads, head_dim, rot_half, has_bias);
+}
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(qkv_rope_split_bf16, xinfer::aot::mxfp8_glue::qkv_rope_split_bf16);
+
+extern "C" {
 int32_t xinfer_aot_swiglu_mx_quant_call(void*, void*, void*, int64_t, int64_t, int64_t, void* stream);
 const char* xinfer_aot_swiglu_mx_quant_get_last_error();
 }
