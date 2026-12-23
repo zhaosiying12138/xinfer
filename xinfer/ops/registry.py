@@ -38,6 +38,7 @@ BUILTIN_MODULES = ("xinfer.ops.backends.cuda.attn", "xinfer.ops.backends.cuda.ge
                    "xinfer.ops.backends.ascend.bf16.attn", "xinfer.ops.backends.ascend.bf16.norm",
                    "xinfer.ops.backends.ascend.bf16.rope", "xinfer.ops.backends.ascend.bf16.flow",
                    "xinfer.ops.backends.ascend.mxfp8",
+                   "xinfer.ops.backends.ascend.hifp8.ops", "xinfer.ops.backends.ascend.hifp8.attn",
                    "xinfer.ops.backends.ascend.official",
                    "xinfer.ops.backends.ascend.cann", "xinfer.ops.backends.rpu.registration")
 STRICT_ENV = "XINFER_OPS_STRICT"
@@ -246,6 +247,9 @@ class OpTable:
                 def bind(*, layer_index, _i=implementation, _binder=binder):
                     return wrap(replace(_i, function=_binder(layer_index=layer_index)))
                 function.bind = bind
+            for attr, sub in vars(implementation.function).items():
+                if not attr.startswith("_") and attr != "bind" and callable(sub):
+                    setattr(function, attr, wrap(replace(implementation, function=sub)))
             selections[name] = replace(implementation, function=function)
         return OpTable(self.platform_name, selections)
 

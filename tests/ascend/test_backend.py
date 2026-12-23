@@ -24,7 +24,8 @@ def isolated_backend(monkeypatch):
     module_names = ("xinfer.ops.backends.ascend.bf16._torch_attn", "xinfer.ops.backends.ascend.bf16.norm",
                     "xinfer.ops.backends.ascend.bf16.gemm", "xinfer.ops.backends.ascend.bf16.attn",
                     "xinfer.ops.backends.ascend.bf16.rope", "xinfer.ops.backends.ascend.bf16.flow",
-                    "xinfer.ops.backends.ascend.official")
+                    "xinfer.ops.backends.ascend.mxfp8", "xinfer.ops.backends.ascend.hifp8.ops",
+                    "xinfer.ops.backends.ascend.hifp8.attn", "xinfer.ops.backends.ascend.official")
     registry = OpRegistry()
     for name in ops.registry.names():
         registry.define(ops.registry.spec(name))

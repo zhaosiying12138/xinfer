@@ -287,6 +287,36 @@ __simd_callee__ inline vector_bool psel(vector_bool src_0, vector_bool src_1,
 
 // Keep conversion dispatch on the CCE intrinsic to cover its full type matrix.
 // The trailing controls vary by dtype: part/round, optional rs/part, then mode.
+#if (__NPU_ARCH__ == 3510)
+template <typename U, typename Sat, typename Part, typename Mode,
+          typename std::enable_if<std::is_same<U, fp8_e4_t>::value, int>::type = 0>
+__simd_callee__ inline vec_t<fp8_e4_t>
+vcvt(vector_f32 src, vector_bool mask, __cce_simd::RoundHType, Sat, Part, Mode) {
+  vector_f32 v = src;
+  if constexpr (std::is_same<typename std::decay<Sat>::type,
+                             __cce_simd::RSEnableType>::value) {
+    vector_f32 clamped;
+    asc_max_scalar(clamped, src, -32768.0f, mask);
+    asc_min_scalar(clamped, clamped, 32768.0f, mask);
+    vector_bool is_nan;
+    asc_ne(is_nan, src, src, mask);
+    asc_select(v, src, clamped, is_nan);
+  }
+  vector_hifloat8_t dst;
+  using P = typename std::decay<Part>::type;
+  if constexpr (std::is_same<P, __cce_simd::PartP0Type>::value) {
+    asc_float2hif8_rna_sat(dst, v, mask, ASC_DISPERSE_FIRST_QUARTER);
+  } else if constexpr (std::is_same<P, __cce_simd::PartP1Type>::value) {
+    asc_float2hif8_rna_sat(dst, v, mask, ASC_DISPERSE_SECOND_QUARTER);
+  } else if constexpr (std::is_same<P, __cce_simd::PartP2Type>::value) {
+    asc_float2hif8_rna_sat(dst, v, mask, ASC_DISPERSE_THIRD_QUARTER);
+  } else {
+    asc_float2hif8_rna_sat(dst, v, mask, ASC_DISPERSE_FOURTH_QUARTER);
+  }
+  return *reinterpret_cast<vec_t<fp8_e4_t> *>(&dst);
+}
+#endif
+
 template <typename U, typename SrcVec, typename... Controls>
 __simd_callee__ inline vec_t<U> vcvt(SrcVec src, vector_bool mask,
                                      Controls... controls) {

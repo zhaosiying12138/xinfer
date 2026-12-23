@@ -74,6 +74,7 @@ set(XINFER_TILELANG_PYTHON "${Python_EXECUTABLE}" CACHE FILEPATH
 set(_TL_INCLUDE "${PROJECT_SOURCE_DIR}/third_party/tilelang/include")
 file(GLOB _TL_HEADERS CONFIGURE_DEPENDS "${_TL_INCLUDE}/tl_templates/ascend/*.h")
 file(GLOB_RECURSE _AOT_PYTHON_SOURCES CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/*.py")
+file(GLOB_RECURSE _AOT_ASC_SOURCES CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/hifp8/*.asc" "${PROJECT_SOURCE_DIR}/hifp8/*.h")
 set(_AOT_OBJECTS "")
 function(xinfer_aot_module group module)
   set(_kernels "${ARGN}")
@@ -87,7 +88,7 @@ function(xinfer_aot_module group module)
       "XINFER_BISHENG_HOME=${XINFER_BISHENG_HOME}"
       "XINFER_TILELANG_PYTHON=${XINFER_TILELANG_PYTHON}"
       /bin/bash ${PROJECT_SOURCE_DIR}/tools/aot-generate.sh ${CMAKE_BINARY_DIR}/aot/${group} ${module} ${_kernels}
-    DEPENDS tools/generate.py tools/abi.py tools/aot-generate.sh ${_AOT_PYTHON_SOURCES} ${_TL_HEADERS}
+    DEPENDS tools/generate.py tools/abi.py tools/aot-generate.sh ${_AOT_PYTHON_SOURCES} ${_AOT_ASC_SOURCES} ${_TL_HEADERS}
     VERBATIM)
   list(APPEND _AOT_OBJECTS ${_generated})
   set(_AOT_OBJECTS "${_AOT_OBJECTS}" PARENT_SCOPE)
@@ -131,6 +132,27 @@ xinfer_aot_module(qkv_rope_split mxfp8.qkv_rope_split qkv_rope_split_bf16)
 xinfer_aot_module(gdn_beta_decay bf16.beta_decay gdn_beta_decay)
 xinfer_aot_module(gdn_silu_qkv_norm bf16.silu_qkv_norm gdn_silu_qkv_norm)
 xinfer_aot_module(gdn_gated_rmsnorm bf16.gated_rms_norm gdn_gated_rmsnorm)
+xinfer_aot_module(hifp8_quant hifp8.quantize
+  hf8_static_quant hf8_dynamic_quant hf8_dyn_quant_small hf8_dyn_coremax
+  hf8_dyn_quant_from_coremax hf8_scale_to_qparam hf8_scale_to_qparam_bias)
+xinfer_aot_module(hifp8_act hifp8.activation_quant
+  hf8_swiglu_static_quant hf8_swiglu_dynamic_quant hf8_dyn_swiglu_small hf8_dyn_swiglu_coremax
+  hf8_gelu_tanh_static_quant hf8_gelu_tanh_dynamic_quant hf8_dyn_gelu_tanh_coremax hf8_gelu_static_quant)
+xinfer_aot_module(hifp8_norm hifp8.norm_quant
+  hf8_rmsnorm_static_quant hf8_rmsnorm_dynamic_quant hf8_dyn_rmsnorm_small hf8_dyn_rmsnorm_coremax
+  hf8_add_rmsnorm_keep_quant hf8_layernorm_static_quant hf8_layernorm_dynamic_quant hf8_dyn_layernorm_coremax)
+xinfer_aot_module(hifp8_adarms hifp8.adarms_quant
+  hf8_modulated_rmsnorm_quant hf8_gated_residual_modulated_rmsnorm_quant
+  hf8_double_adarmsnorm_gated_residual_quant)
+xinfer_aot_module(hifp8_gdn hifp8.gdn_epilogue hf8_gdr_gate_rmsnorm_quant)
+xinfer_aot_module(hifp8_qkv hifp8.qkv_rope
+  hf8_qkv_bias_rope_kvcache hf8_qkv_norm_rope_kvcache
+  hf8_qkv_norm_rope_kvcache_hf8 hf8_qkv_norm_rope_prefill_hf8 hf8_qkv_rope_split hf8_quant_prompt_kv)
+xinfer_aot_module(hifp8_cube_gemm hifp8.smallm_cube hf8_smallm_cube)
+xinfer_aot_module(hifp8_cube_attn hifp8.cube_attn
+  hf8_cube_causal_prefill_d256 hf8_cube_gated_kvcache_action_d256
+  hf8_cube_segment_vision_d64 hf8_cube_gated_kvcache_action_scan64_d256
+  hf8_action_splitkv_reduce_gate_d256)
 
 set(XINFER_TORCH_ROOT "" CACHE PATH "The venv site-packages root carrying torch/ and torch_npu/ for the static bridges")
 if(NOT XINFER_TORCH_ROOT)
@@ -165,6 +187,7 @@ set(KERNEL_${_SOC_UC}_SOURCES
   elem/aot_glue.cc
   mxfp8/aot_glue.cc
   bf16/aot_glue.cc
+  hifp8/aot_glue.cc
   ${_AOT_OBJECTS}
 )
 

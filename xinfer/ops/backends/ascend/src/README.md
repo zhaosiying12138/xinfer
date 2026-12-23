@@ -37,6 +37,7 @@ are needed. The TileLang compiler and standard Ascend SDK remain toolchain depen
 | `norm` | normalization and rotary/split layouts |
 | `mxfp8` | MXFP8 group-scale quantization and fused quantization epilogues |
 | `bf16` | BF16 fused epilogues such as GDN gate, Q/K norm and gated RMSNorm |
+| `hifp8` | HiFloat8 per-tensor/per-token TileLang vector quantizers & fused epilogues (`ROUND_H` -> `asc_float2hif8_rna_sat`), plus `STATIC_ASCENDC` Cube `hifloat8_t` small-M GEMM and optional Cube Attention |
 | `denoise` | flow input and output |
 | `elem`, `finish` | elementwise and GEMM epilogues |
 | `common` | CANN bridges and build information |
