@@ -6,7 +6,7 @@
 
 RTX 5090 与昇腾 950DT 上的延迟、单卡服务容量和开环精度见[验证结果](wall_oss_1_0_nano_validation.zh-CN.md)。
 
-在 CUDA 或昇腾 950DT 上使用低精度推理时，在下方的服务命令中加入 `--model-options '{"quantization":"mxfp8"}'`（CUDA SM120 也支持 `"nvfp4"`），或者向 `Policy` 传入 `quantization="mxfp8"`。引擎读取同一份 checkpoint，在加载时量化视觉块和提示词投影层。动作阶段继续使用 BF16 计算组合。各阶段的选项、算子要求和验证方式见[模型设计](wall_oss_1_0_nano_design.zh-CN.md)（[MXFP8](wall_oss_1_0_nano_design.zh-CN.md#mxfp8)、[NVFP4](wall_oss_1_0_nano_design.zh-CN.md#nvfp4)）。
+在 CUDA 或昇腾 950DT 上使用低精度推理时，可在下方服务命令中加入 `--model-options '{"quantization":"hifloat8"}'`（昇腾 950DT）、`--model-options '{"quantization":"mxfp8"}'`（CUDA 或昇腾 950DT）或 `"nvfp4"`（CUDA SM120），或向 `Policy` 传入 `quantization="hifloat8"` / `"mxfp8"`。`mxfp8` 与 `nvfp4` 量化视觉块与提示词投影层，动作阶段保留 BF16；`hifloat8` 量化视觉、预填充（含 Gated DeltaNet 的 `in_proj_qkv`/`in_proj_z`/`out_proj`）与动作专家的全部主干线性层——并在静态校准 checkpoint 中启用自研 Arch35 HiFloat8 Cube 注意力（`quantize_attention=True`）——同时将 GDN 递推扫描（`quantize_gdn=False`）、指数 `alpha`/`beta` 门控（`quantize_alpha_beta=False`）及极小的 `FlowHead` 保留在 BF16/FP32。静态校准使用 `tools/quantize_hifloat8.py`。各阶段选项、算子要求和验证见 [HiFloat8 指南](../hifloat8.zh-CN.md)和[模型设计](wall_oss_1_0_nano_design.zh-CN.md)（[MXFP8](wall_oss_1_0_nano_design.zh-CN.md#mxfp8)、[NVFP4](wall_oss_1_0_nano_design.zh-CN.md#nvfp4)）。
 
 ## Checkpoint 要求
 

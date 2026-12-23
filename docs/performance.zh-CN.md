@@ -43,28 +43,55 @@
       <td>WALL-OSS-1.0-Nano</td>
       <td>BF16</td>
       <td>昇腾 950DT</td>
-      <td>20.6 ms</td>
+      <td>23.7 ms</td>
       <td>15</td>
-      <td>129 / 164 ms</td>
-      <td>84.5 req/s</td>
+      <td>123 / 146 ms</td>
+      <td>82.8 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-1.0-Nano</td>
-      <td>视觉和预填充 MXFP8</td>
+      <td>视觉和预填充 MXFP8（1×128）</td>
       <td>昇腾 950DT</td>
-      <td>18.6 ms</td>
-      <td>19</td>
-      <td>117 / 151 ms</td>
-      <td>104.5 req/s</td>
+      <td>22.4 ms</td>
+      <td>16</td>
+      <td>106 / 129 ms</td>
+      <td>91.3 req/s</td>
+    </tr>
+    <tr>
+      <td>WALL-OSS-1.0-Nano</td>
+      <td>HiFloat8 Final（全线性阶段 + Cube 注意力，静态）</td>
+      <td>昇腾 950DT</td>
+      <td>18.9 ms</td>
+      <td>20</td>
+      <td>105 / 129 ms</td>
+      <td>111.3 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-0.5</td>
       <td>BF16</td>
       <td>昇腾 950DT</td>
-      <td>40.0 ms</td>
-      <td>5</td>
-      <td>113 / 132 ms</td>
-      <td>30.7 req/s</td>
+      <td>45.0 ms</td>
+      <td>6</td>
+      <td>170 / 176 ms</td>
+      <td>34.4 req/s</td>
+    </tr>
+    <tr>
+      <td>WALL-OSS-0.5</td>
+      <td>视觉和预填充 MXFP8（1×128）</td>
+      <td>昇腾 950DT</td>
+      <td>55.0 ms</td>
+      <td>4</td>
+      <td>165 / 172 ms</td>
+      <td>25.1 req/s</td>
+    </tr>
+    <tr>
+      <td>WALL-OSS-0.5</td>
+      <td>HiFloat8 Final（全线性阶段，静态）</td>
+      <td>昇腾 950DT</td>
+      <td>29.6 ms</td>
+      <td>10</td>
+      <td>137 / 153 ms</td>
+      <td>59.2 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-1.0-Nano</td>
@@ -98,4 +125,4 @@ BF16 并发数据来自 11 月 13 日的测试，使用 SM120 算子版本 `7336
 
 ## 昇腾 950DT
 
-数据基于昇腾 950DT（`ascend950dt9582`，CANN 9.3.0、PyTorch 2.10.0、TorchNPU 与 `xinfer_kernels_ascend.so`）使用 [examples/ascend/](../examples/ascend/) 配方测得。表中单请求 P50 采用 NPU DVPP 图像解码与缩放（`image_preprocess_device="gpu"`）；使用 CPU 图像预处理时，WALL-OSS-1.0-Nano 单请求 P50 为 36.0 ms（BF16）和 33.2 ms（MXFP8），WALL-OSS-0.5 为 41.6 ms（BF16）。闭环并发压测使用 CPU 图像预处理和带 RTC 的合成观测，每档运行 8 轮、每台机器人每轮 80 次请求（剔除前 20 次）。构建与设备设置见[昇腾指南](ascend950dt.zh-CN.md)。
+数据基于昇腾 950DT（`ascend950dt9582`，CANN 9.3.0、PyTorch 2.10.0、TorchNPU 与 `xinfer_kernels_ascend.so`）使用 [examples/ascend/](../examples/ascend/) 配方以及静态校准 HiFloat8 checkpoint（`tools/quantize_hifloat8.py`，`HiFloat8 Final`：渐缩动态范围均衡 Output-MSE 激活缩放 + 门控代数 SwiGLU 通道平衡）测得。表中单请求 P50 采用 NPU DVPP 图像解码与缩放（`image_preprocess_device="gpu"`），WALL-OSS-1.0-Nano 覆盖全部 216 条录制请求（在 `benchmarks/performance.py` 默认 50 次子集上，HiFloat8 Final 为 `18.6 ms`、MXFP8 为 `19.8 ms`、BF16 为 `21.2 ms`），WALL-OSS-0.5 在 `flow` + `rtc` 上测 50 次（`H=16, M_vit=2112, P=768`）。使用 CPU 图像预处理（`image_preprocess_device="cpu"`）时，WALL-OSS-1.0-Nano 单请求 P50 为 38.9 ms（BF16）、37.4 ms（MXFP8）和 34.3 ms（HiFloat8 Final），WALL-OSS-0.5 为 47.1 ms（BF16）、57.2 ms（MXFP8）和 32.4 ms（HiFloat8 Final）。闭环并发压测使用 CPU 图像预处理和带 RTC 的合成观测，每档运行 8 轮、每台机器人每轮 80 次请求（剔除前 20 次）；WALL-OSS-0.5 容量列报告零欠载线性服务容量（HiFloat8 Final 至 12 台机器人仍零欠载，11 台处达峰值 59.2 req/s）。构建、配方与 `msprof` 剖析细节见[昇腾指南](ascend950dt.zh-CN.md)、[HiFloat8 指南](hifloat8.zh-CN.md)和[昇腾 950DT HiFloat8 技术报告](reports/ascend_950dt_hifloat8_vla_report.zh-CN.md)。

@@ -168,8 +168,13 @@ RTX 5090（驱动 595.91.07，功率上限 575 W，运行结束时 SM 时钟 290
 
 ## 昇腾 950DT
 
-在昇腾 950DT（`ascend950dt9582`，CANN 9.3.0、PyTorch 2.10.0、TorchNPU 与 `xinfer_kernels_ascend.so`）上使用 [wall_oss_0_5.env](../../examples/ascend/wall_oss_0_5.env) 测得。闭环容量测试采用 CPU 图像预处理，每档 8 轮、每台机器人 80 次请求（剔除前 20 次）。
+在昇腾 950DT（`ascend950dt9582`，CANN 9.3.0、PyTorch 2.10.0、TorchNPU 与 `xinfer_kernels_ascend.so`，`H=16, M_vit=2112, P=768`）上使用 [wall_oss_0_5.env](../../examples/ascend/wall_oss_0_5.env)、[wall_oss_0_5_mxfp8.env](../../examples/ascend/wall_oss_0_5_mxfp8.env) 与 [wall_oss_0_5_hifloat8.env](../../examples/ascend/wall_oss_0_5_hifloat8.env)，以及静态校准 HiFloat8（`HiFloat8 Final`：渐缩余量均衡 Output-MSE 静态激活缩放 + 门控代数 SwiGLU 通道平衡）测得。单请求 DVPP P50 启用 `image_preprocess_device="gpu"`；闭环容量测试采用 CPU 图像预处理，每档 8 轮、每台机器人 80 次请求（剔除前 20 次，报告零欠载线性容量）。
 
 | 计算组合 | 视觉 | 预填充 | 动作 | 阶段合计 | DVPP P50 | CPU P50 | 容量（台） | 服务端 P50 / P95 | 峰值吞吐 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| BF16 | 13.17 ms | 15.66 ms | 7.33 ms | 36.17 ms | 40.0 ms | 41.6 ms | 5 | 113.3 / 131.5 ms | 30.7 req/s |
+| BF16 | 13.13 ms | 16.85 ms | 7.45 ms | 37.43 ms | 45.0 ms | 47.1 ms | 6 | 170.0 / 176.4 ms | 34.4 req/s |
+| MXFP8（1×128，视觉、预填充） | 18.84 ms | 21.39 ms | 7.43 ms | 47.66 ms | 55.0 ms | 57.2 ms | 4 | 164.5 / 171.6 ms | 25.1 req/s |
+| HiFloat8 Direct Dyn | 11.10 ms | 10.86 ms | 22.66 ms | 44.61 ms | 51.5 ms | — | 7 | 104.6 / 126.7 ms | 39.8 req/s |
+| HiFloat8 Final（静态） | 7.50 ms | 8.62 ms | 7.08 ms | 23.19 ms | 29.6 ms | 32.4 ms | 10 | 136.6 / 153.3 ms | 59.2 req/s |
+
+在 40 条开源 LIBERO 轨迹上对照 BF16 参考，全三阶段 `HiFloat8 Final` 的原始 MAE 为 `0.019865`（低于 `MXFP8 All-3` `0.023335` `-14.9%`、低于 `MXFP8 V+P` `0.021527` `-7.7%`），解包裹 MAE 为 `0.010824`（持平 `MXFP8 All-3` `0.010798`），最大解包裹误差降至 `0.2906`（低于 `MXFP8 All-3` `0.4705` `-38.2%`、低于 `MXFP8 V+P` `0.4182` `-30.5%`、低于 `HiFloat8 Direct` `0.8517` `-65.9%`），满足完全确定性（`max_abs_diff = 0.0`）且 `captures_after_warmup == 0`。`HiFloat8 Final` 至 12 台机器人仍零 RTC 欠载，11 台处达峰值 `59.2 req/s`（较 BF16 `+72.1%`，较 MXFP8 `+135.9%`）。详见[昇腾 950DT HiFloat8 技术报告](../reports/ascend_950dt_hifloat8_vla_report.zh-CN.md)。

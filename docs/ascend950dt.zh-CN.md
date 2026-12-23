@@ -2,7 +2,7 @@
 
 [English](ascend950dt.md) | 简体中文
 
-WALL-OSS-0.5 和 WALL-OSS-1.0-Nano 在昇腾 950DT（`ascend950dt9582`）上复用共享的算子注册表和引擎。仓内 TileLang AOT 算子与 CANN 桥接构建为 `xinfer_kernels_ascend.so`（`ascend:kernels`），涵盖统一的分块 KV 缓存注意力（`attention_kvcache`，支持无门控与双舍入精确 RNE 门控）、零拷贝 token-major `BSND` / `BNSD_BSND` QKV–注意力–投影流水线、融合 RMSNorm / AdaRMSNorm / Gated DeltaNet / 流匹配算子，以及在运行环境装有 TileLang 编译器时按需预热编译的 `jit_projections`。通用半切分 `rope_full` 在 FP32 下旋转，最后转回输入类型。
+WALL-OSS-0.5 和 WALL-OSS-1.0-Nano 在昇腾 950DT（`ascend950dt9582`）上复用共享的算子注册表和引擎。仓内 TileLang AOT 算子、运行时动态形状 `STATIC_ASCENDC` HiFloat8 向量/Cube 算子与 CANN 桥接构建为 `xinfer_kernels_ascend.so`（`ascend:kernels`），涵盖统一的分块 KV 缓存注意力（`attention_kvcache`，支持无门控与双舍入精确 RNE 门控）、零拷贝 token-major `BSND` / `BNSD_BSND` QKV–注意力–投影流水线、融合 RMSNorm / AdaRMSNorm / Gated DeltaNet / 流匹配算子、原生 **HiFloat8（`HiF8`）** 逐张量量化与 Cube 注意力（[HiFloat8 指南](hifloat8.zh-CN.md)、[技术研究报告](reports/ascend_950dt_hifloat8_vla_report.zh-CN.md)），以及在运行环境装有 TileLang 编译器时按需预热编译的 `jit_projections`。通用半切分 `rope_full` 在 FP32 下旋转，最后转回输入类型。
 
 MXFP8 默认每 128 列共享一个 E8M0 缩放因子，在 CANN 的四个 32 列槽位中重复存储。显式传入 `share_scale_128=False` 才使用独立的 32 列缩放。普通 BF16 输出使用 `npu_quant_matmul`。需要保留累加精度的旋转、激活和重新量化路径使用 FP32 投影，可能缓存反量化后的权重。比较性能时请同时记录预热后的显存和峰值显存。
 
@@ -52,7 +52,7 @@ xinfer-serve --model wall-oss-0.5 --checkpoint /path/to/checkpoint --device npu:
   --warmup flow.msgpack rtc.msgpack --port 33985
 ```
 
-仓内原生算子（`ascend:kernels`）、原生 MXFP8 算子（`ascend:torch_npu`）以及已验证的各算子快速路径默认自动选中并开启，无需传入 `--op-backends` 或额外环境变量。对于 WALL-OSS-1.0-Nano，加载 [wall_oss_1_0_nano.env](../examples/ascend/wall_oss_1_0_nano.env)（BF16）或 [wall_oss_1_0_nano_mxfp8.env](../examples/ascend/wall_oss_1_0_nano_mxfp8.env)（视觉和预填充 MXFP8），并使用 `--model wall-oss-1.0-nano` 及其 checkpoint 和请求。仓内所有昇腾 `.env` 配方均通过 `ASCEND_MODEL_OPTIONS` 为 `xinfer-serve` 传入 `"image_preprocess_device":"gpu"` 以启用 DVPP 设备侧图像处理。WALL-OSS-1.0-Nano 使用共享的 RTC 夹爪限值 5.0。阶段图在预热期间捕获。用 `--resolved-config FILE` 检查选中的算子和服务设置。仓内算子显示为 `ascend:kernels`；选择结果不代表每种调用形状都使用原生算子。
+仓内原生算子（`ascend:kernels`）、原生 MXFP8 与 HiFloat8 算子（`ascend:torch_npu` / `ascend:kernels`）以及已验证的各算子快速路径默认自动选中并开启，无需传入 `--op-backends` 或额外环境变量。对于 WALL-OSS-1.0-Nano，加载 [wall_oss_1_0_nano.env](../examples/ascend/wall_oss_1_0_nano.env)（BF16）、[wall_oss_1_0_nano_mxfp8.env](../examples/ascend/wall_oss_1_0_nano_mxfp8.env)（视觉和预填充 MXFP8）或 [wall_oss_1_0_nano_hifloat8.env](../examples/ascend/wall_oss_1_0_nano_hifloat8.env)（全线性阶段逐张量 HiFloat8，静态校准 checkpoint 同时开启 Cube 注意力），并使用 `--model wall-oss-1.0-nano` 及其 checkpoint 和请求。对于 WALL-OSS-0.5，加载 [wall_oss_0_5.env](../examples/ascend/wall_oss_0_5.env)（BF16）、[wall_oss_0_5_mxfp8.env](../examples/ascend/wall_oss_0_5_mxfp8.env)（视觉和预填充 MXFP8）或 [wall_oss_0_5_hifloat8.env](../examples/ascend/wall_oss_0_5_hifloat8.env)（全线性阶段逐张量 HiFloat8，保留 BF16 FIA）。静态逐张量 HiFloat8 校准（`HiFloat8 Final`）见 [HiFloat8 指南](hifloat8.zh-CN.md)。仓内所有昇腾 `.env` 配方均通过 `ASCEND_MODEL_OPTIONS` 为 `xinfer-serve` 传入 `"image_preprocess_device":"gpu"` 以启用 DVPP 设备侧图像处理。WALL-OSS-1.0-Nano 使用共享的 RTC 夹爪限值 5.0。阶段图在预热期间捕获。用 `--resolved-config FILE` 检查选中的算子和服务设置。仓内算子显示为 `ascend:kernels`；选择结果不代表每种调用形状都使用原生算子。
 
 TorchNPU 官方实现仍需显式选择。例如，`--op-backends gemm_epilogue=ascend:npu_linear` 为该算子选择官方线性实现。
 

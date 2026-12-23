@@ -69,7 +69,7 @@ CUDA kernel library for this GPU: docs/kernels.md
 
 ## Ascend
 
-The [Ascend backend](../xinfer/ops/backends/ascend/) registers kernels by operator family and builds them into `xinfer_kernels_ascend.so`. See the [Ascend guide](ascend950dt.md) for build and usage.
+The [Ascend backend](../xinfer/ops/backends/ascend/) organizes BF16, MXFP8 (`1×128`), and HiFloat8 (`hifp8/`, 39 kernels: 20 TileLang `.py` + 13 `STATIC_ASCENDC` vector `.asc` + 6 `STATIC_ASCENDC` Cube `.asc`) operators into dedicated subdirectories and builds them into `xinfer_kernels_ascend.so`. See the [Ascend guide](ascend950dt.md) and [HiFloat8 guide](hifloat8.md) for build and usage.
 
 ## Tuning generic GEMMs
 
