@@ -36,6 +36,7 @@ are needed. The TileLang compiler and standard Ascend SDK remain toolchain depen
 | `gdn` | Gated DeltaNet preparation and convolution |
 | `norm` | normalization and rotary/split layouts |
 | `mxfp8` | MXFP8 group-scale quantization and fused quantization epilogues |
+| `bf16` | BF16 fused epilogues such as GDN gate, Q/K norm and gated RMSNorm |
 | `denoise` | flow input and output |
 | `elem`, `finish` | elementwise and GEMM epilogues |
 | `common` | CANN bridges and build information |

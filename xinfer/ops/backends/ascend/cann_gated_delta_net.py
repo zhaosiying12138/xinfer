@@ -14,6 +14,16 @@ from threading import Lock
 import torch
 import torch.nn.functional as F
 from xinfer.ops.backends.ascend.core import CORE
+try:
+    from xinfer.ops.backends.ascend import (
+        gdn_beta_decay as _beta_mod,
+        gdn_gated_rms_norm as _grn_mod,
+        gdn_silu_qkv_norm as _sqn_mod,
+    )
+except ImportError:
+    _beta_mod = None
+    _grn_mod = None
+    _sqn_mod = None
 
 
 def _square_cast_qksq(x_t, tokens, two_hk, dk):
@@ -124,7 +134,13 @@ class CannGatedDeltaNet:
             x_t = None
 
         gdn_layout_apply = hk == hv and tokens % 8 == 0 and tokens >= 8
-        if gdn_layout_apply:
+        _qkv_fused = (
+            _sqn_mod.silu_qkv_norm(x_t, tokens, hk, hv, dk, dv)
+            if _sqn_mod is not None and x_t is not None else None
+        )
+        if _qkv_fused is not None:
+            q, k, v = _qkv_fused
+        if _qkv_fused is None and gdn_layout_apply:
             try:
                 from xinfer.ops.backends.ascend.gdn_layout import gdrapply as _gdrapply
             except (ImportError, OSError):
@@ -152,7 +168,7 @@ class CannGatedDeltaNet:
                     with torch.autocast("npu", dtype=qkv.dtype):
                         rs = torch.rsqrt((qk * qk).sum(dim=-1, keepdim=True) + 1e-6)
                 q, k, v = _gdrapply(rows, rs.view(tokens, 2 * hk), tokens, hk, dk)
-        if not gdn_layout_apply:
+        if _qkv_fused is None and not gdn_layout_apply:
             if x_t is None:
                 mixed = F.conv1d(
                     qkv.transpose(1, 2),
@@ -172,9 +188,14 @@ class CannGatedDeltaNet:
             torch.mul(n[0, :, hk:], unit, out=k)
             v = x_t[:, :, 2 * hk * dk:].reshape(tokens, hv, dv).contiguous()
 
+        _bg_fast = (
+            _beta_mod.beta_decay(zba, A_log, dt_bias, tokens, hv, dv)
+            if _beta_mod is not None else None
+        )
         gdnv = None
         if (
-            hv == 16
+            _bg_fast is None
+            and hv == 16
             and dv == 128
             and tokens >= 2
             and tokens % 2 == 0
@@ -187,7 +208,10 @@ class CannGatedDeltaNet:
                 gdnv = None
             else:
                 gdnv = _gdnv_mod.gdrprep(zba, A_log, dt_bias, tokens, hv, dv, qkv.dtype)
-        if gdnv is not None:
+        if _bg_fast is not None:
+            z = zba[..., : hv * dv]
+            beta, g = _bg_fast
+        elif gdnv is not None:
             z = zba[..., : hv * dv]
             beta, g = gdnv
         else:
@@ -214,6 +238,12 @@ class CannGatedDeltaNet:
                 self._buffers[key] = state, lengths, out, final_state, workspace
             state, lengths, out, final_state, workspace = self._buffers[key]
             self._launch(out, final_state, workspace, q, k, v, beta, state, lengths, g, scale)
+            _tail_fused = (
+                _grn_mod.gated_rms_norm(out, z, norm_weight, tokens, hv, dv, eps)
+                if _grn_mod is not None else None
+            )
+            if _tail_fused is not None:
+                return _tail_fused
             if (
                 tokens % 8 == 0
                 and tokens >= 8

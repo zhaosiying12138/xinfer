@@ -70,6 +70,7 @@ _DIRECTORIES = {
     "denoise": ("denoise_input_embed", "denoise_fp32head_cube", "denoise_fp32head_prep"),
     "elem": ("qksq_c6144", "rawsq_r128"),
     "mxfp8": (        "gelu_tanh_mx_quant",        "mask_mx_rows",        "mx_quant",        "mx_quant_fp32",        "qkv_rope_split_bf16",        "swiglu_mx_quant",        "zc_rmsnorm_mx_quant",    ),
+    "bf16": (        "gdn_beta_decay", "gdn_gated_rmsnorm", "gdn_silu_qkv_norm",    ),
 }
 
 _HEADER = """\

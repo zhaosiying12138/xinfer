@@ -128,6 +128,9 @@ xinfer_aot_module(gelu_tanh_mx_quant mxfp8.gelu_tanh_quant gelu_tanh_mx_quant)
 xinfer_aot_module(zc_rmsnorm_mx_quant mxfp8.rms_norm_quant zc_rmsnorm_mx_quant)
 xinfer_aot_module(mask_mx_rows mxfp8.row_mask mask_mx_rows)
 xinfer_aot_module(qkv_rope_split mxfp8.qkv_rope_split qkv_rope_split_bf16)
+xinfer_aot_module(gdn_beta_decay bf16.beta_decay gdn_beta_decay)
+xinfer_aot_module(gdn_silu_qkv_norm bf16.silu_qkv_norm gdn_silu_qkv_norm)
+xinfer_aot_module(gdn_gated_rmsnorm bf16.gated_rms_norm gdn_gated_rmsnorm)
 
 set(XINFER_TORCH_ROOT "" CACHE PATH "The venv site-packages root carrying torch/ and torch_npu/ for the static bridges")
 if(NOT XINFER_TORCH_ROOT)
@@ -161,6 +164,7 @@ set(KERNEL_${_SOC_UC}_SOURCES
   denoise/aot_glue.cc
   elem/aot_glue.cc
   mxfp8/aot_glue.cc
+  bf16/aot_glue.cc
   ${_AOT_OBJECTS}
 )
 
