@@ -171,7 +171,7 @@ class _StageQuant:
         if prefix and prefix in getattr(self.method, "act_scales", {}):
             return self.method.act_scales[prefix]
         raise ValueError(
-            f"Calibrated Per-Tensor Static HiFP8 requires calibrated '{scale_attr}_act_scale' buffers"
+            f"Per-Tensor Static HiFP8 requires calibrated '{scale_attr}_act_scale' buffers"
         )
 
     def quantize_weight(self, group: ParamGroup, name: str, *, target_name: str | None = None,

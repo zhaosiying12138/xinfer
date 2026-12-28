@@ -169,7 +169,7 @@ def quantize_weight(
     weight: torch.Tensor,
     *,
     mode: str = "mse",
-    steps: int = 31,
+    steps: int = 61,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-tensor HiFloat8 weight quantization ``[N, K] -> (uint8[N, K], float32[1])``."""
     if weight.ndim != 2:
@@ -183,14 +183,34 @@ def quantize_weight(
 
     w32 = weight.to(torch.float32)
     _, _, full_lut = _tables(w32.device)
-    alphas = torch.linspace(0.40, 1.00, steps, device=w32.device, dtype=torch.float32)
+    t_amax = float(w32.abs().amax().item())
+    if t_amax <= 0.0:
+        return quantize_values(w32, scale=torch.zeros((1,), device=w32.device, dtype=torch.float32), per_tensor=True)
 
-    t_amax = w32.abs().amax()
-    s_cands = (t_amax * alphas) / HIFLOAT8_DYN_MAX
+    s_amax16 = t_amax / HIFLOAT8_DYN_MAX
+    if steps == 1:
+        cands = [s_amax16]
+    else:
+        flat_abs = w32.abs().reshape(-1)
+        if flat_abs.numel() > 1_000_000:
+            flat_abs = flat_abs[:: max(1, flat_abs.numel() // 1_000_000)]
+        q999 = float(torch.quantile(flat_abs, 0.999).item())
+        s_core_lo = s_amax16 * 0.40
+        s_lo = max(t_amax / 2048.0, min(s_core_lo, (q999 / HIFLOAT8_DYN_MAX) * 0.35 if q999 > 0.0 else t_amax / 2048.0))
+        if s_lo < s_core_lo * 0.98 and steps >= 6:
+            n_tail = max(2, steps // 3)
+            n_core = steps - n_tail
+            tail = torch.exp(torch.linspace(math.log(s_lo), math.log(s_core_lo), n_tail)).tolist()
+            core = torch.linspace(s_core_lo, s_amax16 * 1.05, n_core).tolist()
+            cands = sorted(set(tail + core + [s_amax16]))
+        else:
+            cands = sorted(set(torch.linspace(s_core_lo, s_amax16 * 1.05, steps).tolist() + [s_amax16]))
+
+    s_cands = torch.tensor(cands, device=w32.device, dtype=torch.float32)
     best_err = None
     best_s = s_cands[-1:]
     best_q = None
-    for idx in range(steps):
+    for idx in range(s_cands.numel()):
         s_val = s_cands[idx : idx + 1]
         q_cand, _ = quantize_values(w32, scale=s_val, per_tensor=True)
         err = (full_lut[q_cand.to(torch.int64)] * s_val - w32).square().sum()

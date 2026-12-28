@@ -1,4 +1,4 @@
-"""Pre-quantized Calibrated Per-Tensor Static HiFP8 checkpoint target preparation for ``load_mapped``."""
+"""Pre-quantized Per-Tensor Static HiFP8 checkpoint target preparation for ``load_mapped``."""
 
 from __future__ import annotations
 
@@ -8,8 +8,9 @@ import torch
 
 from xinfer.loader.mapping import Source
 from xinfer.loader.safetensors import SafetensorsCheckpoint
-from xinfer.models.layers.quantization.hifp8 import HIFP8_ALIASES
 from xinfer.ops.reference import hifloat8 as hifloat8_ref
+
+_HIFP8_ALIASES = frozenset({"hifp8", "hifloat8"})
 
 
 def _find_scale_key(key: str, available: set[str]) -> str | None:
@@ -22,7 +23,7 @@ def _find_scale_key(key: str, available: set[str]) -> str | None:
 
 def _owner_consumes_weight_q(owner: torch.nn.Module) -> bool:
     quant = getattr(owner, "quant", None)
-    if getattr(quant, "name", None) in HIFP8_ALIASES:
+    if getattr(quant, "name", None) in _HIFP8_ALIASES:
         return True
     return not hasattr(owner, "quant")
 
@@ -63,7 +64,7 @@ def prepare_prequantized_targets(
     quant_cfg: Mapping,
 ) -> dict[str, Source]:
     """Rewrite meta targets and ``mapping`` for pre-quantized per-tensor HiFP8 checkpoints."""
-    if quant_cfg.get("quant_method") not in HIFP8_ALIASES:
+    if quant_cfg.get("quant_method") not in _HIFP8_ALIASES:
         raise ValueError(f"unsupported pre-quantized format {quant_cfg.get('quant_method')!r}")
     available = set(checkpoint.keys())
     targets = dict(module.named_parameters())
@@ -82,7 +83,7 @@ def prepare_prequantized_targets(
         if all(k in available for k in q_keys) and all(sk is not None for sk in s_keys):
             s_keys_clean = tuple(sk for sk in s_keys if sk is not None)
             if any(checkpoint.shape(sk) != (1,) for sk in s_keys_clean):
-                raise ValueError(f"{target_name}: Calibrated Per-Tensor Static HiFP8 requires scalar [1] weight scales")
+                raise ValueError(f"{target_name}: Per-Tensor Static HiFP8 requires scalar [1] weight scales")
             owner_name, _, attr = target_name.rpartition(".")
             owner = module.get_submodule(owner_name) if owner_name else module
             target_tensor = targets[target_name]
@@ -160,7 +161,7 @@ def prepare_prequantized_targets(
             qkvz_q_keys = q_keys[:2]
             qkvz_s_keys = tuple(sk for sk in s_keys[:2] if sk is not None)
             if any(checkpoint.shape(sk) != (1,) for sk in qkvz_s_keys):
-                raise ValueError(f"{target_name}: Calibrated Per-Tensor Static HiFP8 requires scalar [1] weight scales")
+                raise ValueError(f"{target_name}: Per-Tensor Static HiFP8 requires scalar [1] weight scales")
             qkvz_rows = sum(checkpoint.shape(qk)[0] for qk in qkvz_q_keys)
             qkvz_cols = checkpoint.shape(qkvz_q_keys[0])[1]
             ba_rows = checkpoint.shape(source.keys[2])[0] + checkpoint.shape(source.keys[3])[0]

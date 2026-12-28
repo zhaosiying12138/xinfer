@@ -43,8 +43,8 @@ DTYPE = torch.bfloat16
 NUMERICS = ("optimized", "reference")
 QUANT_GROUPS = ("vision", "prefill")  # stages whose GEMMs may run quantized in mxfp8/nvfp4
 QUANT_GROUPS_ALL = ("vision", "prefill", "action")
-# Calibrated Per-Tensor Static HiFP8 preset: Prefill and Action enable HiFP8 Cube Attention
-# (QK-Norm keeps softmax logits bounded), while Vision attention stays on BF16 FIA V5.
+# Per-Tensor Static HiFP8 preset (calibrated or HTEC error-compensated): Prefill and Action enable
+# HiFP8 Cube Attention (QK-Norm keeps softmax logits bounded), while Vision attention stays on BF16 FIA V5.
 QUANT_PRESETS = {
     "bf16": QuantConfig(),
     "mxfp8": QuantConfig(groups={group: "mxfp8" for group in QUANT_GROUPS}),
@@ -288,8 +288,8 @@ class WallXQwen35(VLAModel, nn.Module):
                         name.endswith("_act_scale") for name, _ in stage.named_buffers()
                     ):
                         raise ValueError(
-                            "Calibrated Per-Tensor Static HiFP8 requires calibrated 'act_scale' buffers; "
-                            "export a calibrated checkpoint with tools/quantize_hifp8.py"
+                            "Per-Tensor Static HiFP8 requires calibrated 'act_scale' buffers; "
+                            "export a pre-quantized checkpoint with tools/ascend/quantize_hifp8.py"
                         )
             with use_ops(model._op_table):
                 model.action.prepare()
@@ -309,10 +309,10 @@ class WallXQwen35(VLAModel, nn.Module):
                                 missing.append(mod_name)
                     if missing:
                         raise ValueError(
-                            "Calibrated Per-Tensor Static HiFP8 requires calibrated 'act_scale' buffers for layers: "
+                            "Per-Tensor Static HiFP8 requires calibrated 'act_scale' buffers for layers: "
                             + ", ".join(missing[:8])
                             + (f" (and {len(missing) - 8} more)" if len(missing) > 8 else "")
-                            + "; export a calibrated checkpoint with tools/quantize_hifp8.py"
+                            + "; export a pre-quantized checkpoint with tools/ascend/quantize_hifp8.py"
                         )
                 process_weights(model)
         return model

@@ -1,11 +1,17 @@
-"""Calibrate and export Calibrated Per-Tensor Static HiFP8 VLA checkpoints for Ascend 950DT.
+"""Calibrate, error-compensate, and export Per-Tensor Static HiFP8 VLA checkpoints for Ascend 950DT.
 
 Delegates hardware HiFloat8 encoding to CANN ``torch_npu.npu_quantize`` (with silicon-exact
-``xinfer.ops.reference.hifloat8`` fallback on CPU) and reuses XInfer's model weight mappings.
-See Ascend CANN's official quantization toolkit (msModelSlim / cann/ops-nn) for general LLM
-PTQ tooling; this lightweight exporter emits XInfer's schema-v1 ``quantization_config.json``
-plus calibrated per-tensor ``weight_q``/``weight_scale``/``act_scale`` safetensors with gated
-algebraic SwiGLU ``(up_proj / s, down_proj * s)`` outlier balancing.
+``xinfer.ops.reference.hifloat8`` fallback on CUDA/CPU) and reuses XInfer's model weight mappings.
+See Ascend CANN's official quantization toolkit (msModelSlim: https://gitcode.com/Ascend/msmodelslim;
+cann/ops-nn: https://gitcode.com/cann/ops-nn) for general LLM quantization pipelines; this Ascend-only
+CLI supports two zero-runtime-overhead schema-v1 static HiFP8 strategies:
+
+- ``--mode calibrated`` (``calibrated_per_tensor_static``): fast 16-sample PTQ calibration with 1D
+  tapered MSE weight scaling, output-MSE static activation scaling, and gated SwiGLU balancing.
+- ``--mode compensated`` (``error_compensated_per_tensor_static``): Hierarchical Trajectory-Aware
+  Error Compensation (``HTEC``: exact post-Norm SmoothQuant + jointly-gated SwiGLU balancing +
+  Ridge-Hessian/AutoRound layer-group output reconstruction + end-to-end multi-step flow-matching
+  trajectory STE distillation & Picard Huber-IRLS readout calibration).
 """
 
 from __future__ import annotations
@@ -23,7 +29,7 @@ from typing import Any
 import torch
 from safetensors.torch import save_file
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -370,20 +376,50 @@ def calibrate_and_export(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Export a Calibrated Per-Tensor Static HiFP8 VLA checkpoint.")
+    parser = argparse.ArgumentParser(
+        description="Export a Calibrated or HTEC Error-Compensated Per-Tensor Static HiFP8 VLA checkpoint."
+    )
     parser.add_argument("--model", required=True, choices=["wall-oss-0.5", "wall-oss-1.0-nano"])
+    parser.add_argument("--mode", default="calibrated", choices=["calibrated", "compensated"])
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--requests", nargs="+", type=Path, required=True)
-    parser.add_argument("--num-samples", type=int, default=16)
+    parser.add_argument("--num-samples", type=int, default=None)
+    parser.add_argument("--calib-samples", type=int, default=64)
+    parser.add_argument("--val-samples", type=int, default=16)
+    parser.add_argument("--stage1-steps", type=int, default=120)
+    parser.add_argument("--stage2-epochs", type=int, default=5)
+    parser.add_argument("--min-w-sqnr-db", type=float, default=31.54)
+    parser.add_argument("--meta-out", type=Path, default=None)
+    parser.add_argument("--reuse-vp-from", type=Path, default=None)
+    parser.add_argument("--reuse-vp-meta", type=Path, default=None)
     parser.add_argument("--device", default="npu:0")
     parser.add_argument("--quantize-attention", action=argparse.BooleanOptionalAction, default=None)
     args = parser.parse_args(argv)
     q_attn = (args.model == "wall-oss-1.0-nano") if args.quantize_attention is None else bool(args.quantize_attention)
-    summary = calibrate_and_export(
-        model_name=args.model, checkpoint=args.checkpoint, output_dir=args.output,
-        requests=_load_requests(args.requests, args.num_samples), device_str=args.device, quantize_attention=q_attn,
-    )
+    num_samples = (16 if args.mode == "calibrated" else 304) if args.num_samples is None else args.num_samples
+    reqs = _load_requests(args.requests, num_samples)
+    if args.mode == "calibrated":
+        summary = calibrate_and_export(
+            model_name=args.model, checkpoint=args.checkpoint, output_dir=args.output,
+            requests=reqs, device_str=args.device, quantize_attention=q_attn,
+        )
+    else:
+        tool_dir = str(Path(__file__).resolve().parent)
+        if tool_dir not in sys.path:
+            sys.path.insert(0, tool_dir)
+        from compensate_hifp8 import compensate_and_export
+
+        summary = compensate_and_export(
+            model_name=args.model, checkpoint=args.checkpoint, output_dir=args.output,
+            requests=reqs, device_str=args.device, quantize_attention=q_attn,
+            quantize_tensor_fn=_quantize_tensor, collect_targets_fn=_collect_targets,
+            layer_stats_cls=LayerStats, compute_swiglu_scales_fn=compute_swiglu_balance_scales,
+            calib_samples=args.calib_samples, val_samples=args.val_samples,
+            stage1_steps=args.stage1_steps, stage2_epochs=args.stage2_epochs,
+            min_w_sqnr_db=args.min_w_sqnr_db, meta_out=args.meta_out,
+            reuse_vp_from=args.reuse_vp_from, reuse_vp_meta=args.reuse_vp_meta,
+        )
     print(json.dumps(summary, indent=2))
     return 0
 

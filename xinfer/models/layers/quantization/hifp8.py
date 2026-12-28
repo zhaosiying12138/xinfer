@@ -1,4 +1,4 @@
-"""Calibrated Per-Tensor Static HiFP8 quantization for Linear layers (Ascend 950DT exclusive)."""
+"""Per-Tensor Static HiFP8 quantization for Linear layers (Ascend 950DT exclusive)."""
 
 from __future__ import annotations
 
@@ -66,7 +66,7 @@ def resolve_prequantized_config(
     presets: Mapping[str, QuantConfig],
     default_groups: tuple[str, ...],
 ) -> QuantConfig:
-    """Resolve user ``quantization`` against a calibrated static HiFP8 ``quantization_config.json`` (schema v1)."""
+    """Resolve user ``quantization`` against a pre-quantized static HiFP8 ``quantization_config.json`` (schema v1)."""
     if prequant_cfg.get("quant_method") not in HIFP8_ALIASES:
         raise ValueError(f"unsupported checkpoint quantization_config {prequant_cfg!r}")
     schema = prequant_cfg.get("schema_version", 1)
@@ -120,7 +120,12 @@ def resolve_prequantized_config(
 
 
 class HiFP8(QuantMethod):
-    """Calibrated Per-Tensor Static HiFP8 linear quantization (Ascend 950DT exclusive).
+    """Per-Tensor Static HiFP8 linear quantization (Ascend 950DT exclusive).
+
+    Supports schema-v1 pre-quantized checkpoints from both calibrated PTQ
+    (``calibrated_per_tensor_static``) and Hierarchical Trajectory-Aware Error
+    Compensation (``HTEC``, ``error_compensated_per_tensor_static``) with
+    identical runtime tensors and zero runtime overhead.
 
     Options under ``QuantConfig.options["hifp8"]``:
     - ``quantize_attention``: enable HiFP8 Cube Attention on supported QK-Norm attention stacks.
@@ -174,8 +179,8 @@ class HiFP8(QuantMethod):
             if matches:
                 return max(matches, key=lambda item: item[0])[1]
         raise ValueError(
-            f"Calibrated Per-Tensor Static HiFP8 requires calibrated 'act_scale' buffers for {prefix!r}; "
-            "export a calibrated checkpoint with tools/quantize_hifp8.py"
+            f"Per-Tensor Static HiFP8 requires calibrated 'act_scale' buffers for {prefix!r}; "
+            "export a pre-quantized checkpoint with tools/ascend/quantize_hifp8.py"
         )
 
     def quantize_weight(self, weight: torch.Tensor, *, prefix: str | None = None) -> tuple[torch.Tensor, torch.Tensor]:

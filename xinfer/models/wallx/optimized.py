@@ -108,7 +108,7 @@ class _FormatStage(nn.Module):
             if name == "qkv_z" and hasattr(group, "ba"):
                 return {pt_key: True}
             raise ValueError(
-                f"Calibrated Per-Tensor Static HiFP8 requires calibrated '{name}_act_scale' buffers"
+                f"Per-Tensor Static HiFP8 requires calibrated '{name}_act_scale' buffers"
             )
         return {key: scale, pt_key: True}
 

@@ -1,4 +1,4 @@
-"""Unit tests for Calibrated Per-Tensor Static HiFP8 reference ops, quantization config, and fusable forms."""
+"""Unit tests for Per-Tensor Static HiFP8 reference ops, quantization config, and fusable forms."""
 
 from __future__ import annotations
 
@@ -69,6 +69,19 @@ def test_hifp8_weight_mse_and_fused_reference_parity():
     q_fused, _ = ref.rms_norm_quantize(x, gamma, 1e-6, scale=s_a, per_tensor=True)
     q_plain, _ = ref.quantize(ops.reference.rms_norm(x, gamma, 1e-6), scale=s_a, per_tensor=True)
     assert torch.equal(q_fused, q_plain)
+
+
+def test_hifp8_weight_mse_uses_tapered_headroom_for_outliers():
+    torch.manual_seed(13)
+    w = torch.randn(128, 128, dtype=torch.float32) * 0.05
+    w[0, 0] = 30.0  # >100x outlier simulating heavy-tailed Action Expert mlp.down weights
+    wq, ws = ref.quantize_weight(w, mode="mse")
+    w_deq = ref.dequantize(wq, ws)
+    sig = float(w.double().square().sum().item())
+    err = float((w.double() - w_deq.double()).square().sum().item())
+    sqnr_db = 10.0 * (torch.log10(torch.tensor(sig / max(err, 1e-30))).item())
+    assert sqnr_db > 30.0
+    assert float(ws.item()) < float(w.abs().amax().item()) * 0.40 / ref.HIFLOAT8_DYN_MAX
 
 
 def test_hifp8_config_canonical_and_legacy_alias(tmp_path):

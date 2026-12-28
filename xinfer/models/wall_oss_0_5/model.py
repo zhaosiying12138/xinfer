@@ -345,8 +345,8 @@ class WallOSS05(VLAModel, nn.Module):
                     )
                     if has_q and not any(name.endswith("_act_scale") for name, _ in stage.named_buffers()):
                         raise ValueError(
-                            "Calibrated Per-Tensor Static HiFP8 requires calibrated 'act_scale' buffers; "
-                            "export a calibrated checkpoint with tools/quantize_hifp8.py"
+                            "Per-Tensor Static HiFP8 requires calibrated 'act_scale' buffers; "
+                            "export a pre-quantized checkpoint with tools/ascend/quantize_hifp8.py"
                         )
             with use_ops(model._op_table):
                 for stage in (model.vision, model.prefill_stack, model.action):
