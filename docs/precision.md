@@ -16,7 +16,7 @@ is that of its checkpoint.
 | Optimized against reference, per stage | `tests/models/test_wall_oss_0_5_optimized.py` | each stage of the optimized composition against the reference's result from the same inputs, within a tolerance; CUDA graph replays equal eager runs bit for bit |
 | Structure of both compositions | `tests/models/test_wall_oss_0_5_tiny.py`, `tests/models/test_wall_oss_1_0_nano_tiny.py` | a tiny random checkpoint on the CPU: complete weight mapping, the stages through the engine, pinned RTC actions returned exactly, the optimized composition close to the reference |
 | End to end | `tests/models/test_wall_oss_1_0_nano_policy.py` | WALL-OSS-1.0-Nano through `Policy` with a supplied checkpoint, in both compositions |
-| Quantization SQNR & LIBERO open-loop | `tests/unit/test_hifp8.py`, `tests/ascend/hifp8/` | HiFP8 reference/kernel parity, `NPUGraph` bitwise determinism, and 40-trajectory LIBERO open-loop evaluation comparing Ascend Calibrated Per-Tensor Static HiFP8 against `MXFP8 (1×128)` and BF16 reference ([Ascend 950DT HiFP8 report](ascend950dt_hifp8_report.md)) |
+| Quantization SQNR & LIBERO open-loop | `tests/unit/test_hifp8.py`, `tests/unit/test_quantize_hifp8.py`, `tests/ascend/hifp8/` | HiFP8 reference/kernel parity, `NPUGraph` bitwise determinism, and 40-trajectory LIBERO open-loop evaluation comparing Ascend Calibrated and HTEC Error-Compensated Per-Tensor Static HiFP8 against `MXFP8 (1×128)` and BF16 reference ([Ascend 950DT HiFP8 report](ascend950dt_hifp8_report.md)) |
 
 The tests with real checkpoints need a GPU and the model's assets (the environment variables each test names); they
 skip without them. The tiny-checkpoint tests run in CI. WALL-OSS-1.0-Nano's optimized composition was also compared stage by

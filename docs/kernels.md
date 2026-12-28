@@ -69,7 +69,7 @@ CUDA kernel library for this GPU: docs/kernels.md
 
 ## Ascend
 
-The [Ascend backend](../xinfer/ops/backends/ascend/) organizes BF16, MXFP8 (`1×128`, 10 runtime-shape-generic AscendC SIMD kernels in `src/mxfp8/` + load-time `FRACTAL_NZ` weights), and Calibrated Per-Tensor Static HiFP8 (`hifp8/`, 23 kernels: 7 TileLang `.py` vector + 11 `STATIC_ASCENDC` hot vector `.asc` + 5 `STATIC_ASCENDC` Cube `.asc`) operators into dedicated subdirectories and builds them into `xinfer_kernels_ascend.so`. See the [Ascend guide](ascend950dt.md) and [HiFP8 guide](hifp8.md) for build and usage.
+The [Ascend backend](../xinfer/ops/backends/ascend/) organizes BF16, MXFP8 (`1×128`, 10 runtime-shape-generic AscendC SIMD kernels in `src/mxfp8/` + load-time `FRACTAL_NZ` weights), and Per-Tensor Static HiFP8 (`hifp8/`, shared identically by Calibrated and HTEC Error-Compensated checkpoints; 23 kernels: 7 TileLang `.py` vector + 11 `STATIC_ASCENDC` hot vector `.asc` + 5 `STATIC_ASCENDC` Cube `.asc`) operators into dedicated subdirectories and builds them into `xinfer_kernels_ascend.so`. See the [Ascend guide](ascend950dt.md) and [HiFP8 guide](hifp8.md) for build and usage.
 
 ## Tuning generic GEMMs
 

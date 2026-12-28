@@ -37,7 +37,7 @@ are needed. The TileLang compiler and standard Ascend SDK remain toolchain depen
 | `norm` | normalization and rotary/split layouts |
 | `mxfp8` | MXFP8 group-scale quantization and fused quantization epilogues |
 | `bf16` | BF16 fused epilogues such as GDN gate, Q/K norm and gated RMSNorm |
-| `hifp8` | 23 Calibrated Per-Tensor Static HiFP8 kernels: 7 TileLang `.py` vector kernels (`ROUND_H` -> `asc_float2hif8_rna_sat`), 11 runtime-shape-generic `STATIC_ASCENDC` hot vector `.asc` kernels (`_vec_static_common.h`), and 5 `STATIC_ASCENDC` Cube `hifloat8_t` small-M GEMM and Cube Attention kernels (`_cube_attn_common.h`) |
+| `hifp8` | 23 Per-Tensor Static HiFP8 kernels (shared identically by Calibrated and HTEC Error-Compensated checkpoints): 7 TileLang `.py` vector kernels (`ROUND_H` -> `asc_float2hif8_rna_sat`), 11 runtime-shape-generic `STATIC_ASCENDC` hot vector `.asc` kernels (`_vec_static_common.h`), and 5 `STATIC_ASCENDC` Cube `hifloat8_t` small-M GEMM and Cube Attention kernels (`_cube_attn_common.h`) |
 | `denoise` | flow input and output |
 | `elem`, `finish` | elementwise and GEMM epilogues |
 | `common` | CANN bridges and build information |

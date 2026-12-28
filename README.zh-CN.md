@@ -76,8 +76,8 @@ finally:
 
 | 模型 | 模型 ID | 精度 | 实时分块（real-time chunking） | 指南 |
 |---|---|---|---|---|
-| WALL-OSS-1.0-Nano | `wall-oss-1.0-nano` | BF16；昇腾 950DT 可选带校准的逐张量静态 HiFP8（全线性阶段 + Cube 注意力），另支持 MXFP8 或 NVFP4 | 支持 | [安装与输入](docs/models/wall_oss_1_0_nano.zh-CN.md) |
-| WALL-OSS-0.5 | `wall-oss-0.5` | BF16；昇腾 950DT 可选带校准的逐张量静态 HiFP8（全线性阶段）或 MXFP8（视觉与预填充） | 支持 | [安装与输入](docs/models/wall_oss_0_5.zh-CN.md) |
+| WALL-OSS-1.0-Nano | `wall-oss-1.0-nano` | BF16；昇腾 950DT 可选带校准或 HTEC 误差补偿的逐张量静态 HiFP8（全线性阶段 + Cube 注意力），另支持 MXFP8 或 NVFP4 | 支持 | [安装与输入](docs/models/wall_oss_1_0_nano.zh-CN.md) |
+| WALL-OSS-0.5 | `wall-oss-0.5` | BF16；昇腾 950DT 可选带校准或 HTEC 误差补偿的逐张量静态 HiFP8（全线性阶段）或 MXFP8（视觉与预填充） | 支持 | [安装与输入](docs/models/wall_oss_0_5.zh-CN.md) |
 
 WALL-OSS-0.5 需要使用[内部 checkpoint 布局](docs/models/wall_oss_0_5.zh-CN.md#环境要求)。
 
@@ -148,7 +148,7 @@ WALL-OSS-0.5 需要使用[内部 checkpoint 布局](docs/models/wall_oss_0_5.zh-
     </tr>
     <tr>
       <td>WALL-OSS-1.0-Nano</td>
-      <td>带校准的逐张量静态 HiFP8（全线性阶段 + Cube 注意力）</td>
+      <td>逐张量静态 HiFP8：带校准与 HTEC 误差补偿（全线性阶段 + Cube 注意力）</td>
       <td>昇腾 950DT</td>
       <td>18.0 ms</td>
       <td>20</td>
@@ -175,7 +175,7 @@ WALL-OSS-0.5 需要使用[内部 checkpoint 布局](docs/models/wall_oss_0_5.zh-
     </tr>
     <tr>
       <td>WALL-OSS-0.5</td>
-      <td>带校准的逐张量静态 HiFP8（全线性阶段）</td>
+      <td>逐张量静态 HiFP8：带校准与 HTEC 误差补偿（全线性阶段）</td>
       <td>昇腾 950DT</td>
       <td>30.4 ms</td>
       <td>10</td>

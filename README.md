@@ -76,8 +76,8 @@ finally:
 
 | Model | Model ID | Precision | Real-time chunking | Guide |
 |---|---|---|---|---|
-| WALL-OSS-1.0-Nano | `wall-oss-1.0-nano` | BF16; optional Calibrated Per-Tensor Static HiFP8 (all linear stages + Cube Attention on Ascend 950DT), MXFP8, or NVFP4 | Supported | [Setup and inputs](docs/models/wall_oss_1_0_nano.md) |
-| WALL-OSS-0.5 | `wall-oss-0.5` | BF16; optional Calibrated Per-Tensor Static HiFP8 (all linear stages) or MXFP8 (vision and prefill) on Ascend 950DT | Supported | [Setup and inputs](docs/models/wall_oss_0_5.md) |
+| WALL-OSS-1.0-Nano | `wall-oss-1.0-nano` | BF16; optional Calibrated or HTEC Error-Compensated Per-Tensor Static HiFP8 (all linear stages + Cube Attention on Ascend 950DT), MXFP8, or NVFP4 | Supported | [Setup and inputs](docs/models/wall_oss_1_0_nano.md) |
+| WALL-OSS-0.5 | `wall-oss-0.5` | BF16; optional Calibrated or HTEC Error-Compensated Per-Tensor Static HiFP8 (all linear stages) or MXFP8 (vision and prefill) on Ascend 950DT | Supported | [Setup and inputs](docs/models/wall_oss_0_5.md) |
 
 WALL-OSS-0.5 requires the [internal checkpoint layout](docs/models/wall_oss_0_5.md#requirements).
 
@@ -148,7 +148,7 @@ Single-accelerator measurements from `benchmarks/performance.py` using the produ
     </tr>
     <tr>
       <td>WALL-OSS-1.0-Nano</td>
-      <td>Calibrated Per-Tensor Static HiFP8 (all linear stages + Cube Attn)</td>
+      <td>Per-Tensor Static HiFP8: Calibrated &amp; HTEC (all linear stages + Cube Attn)</td>
       <td>Ascend 950DT</td>
       <td>18.0 ms</td>
       <td>20</td>
@@ -175,7 +175,7 @@ Single-accelerator measurements from `benchmarks/performance.py` using the produ
     </tr>
     <tr>
       <td>WALL-OSS-0.5</td>
-      <td>Calibrated Per-Tensor Static HiFP8 (all linear stages)</td>
+      <td>Per-Tensor Static HiFP8: Calibrated &amp; HTEC (all linear stages)</td>
       <td>Ascend 950DT</td>
       <td>30.4 ms</td>
       <td>10</td>

@@ -59,7 +59,7 @@ Single-accelerator measurements from `benchmarks/performance.py` using the produ
     </tr>
     <tr>
       <td>WALL-OSS-1.0-Nano</td>
-      <td>Calibrated Per-Tensor Static HiFP8 (all linear stages + Cube Attn)</td>
+      <td>Per-Tensor Static HiFP8: Calibrated &amp; HTEC (all linear stages + Cube Attn)</td>
       <td>Ascend 950DT</td>
       <td>18.0 ms</td>
       <td>20</td>
@@ -86,7 +86,7 @@ Single-accelerator measurements from `benchmarks/performance.py` using the produ
     </tr>
     <tr>
       <td>WALL-OSS-0.5</td>
-      <td>Calibrated Per-Tensor Static HiFP8 (all linear stages)</td>
+      <td>Per-Tensor Static HiFP8: Calibrated &amp; HTEC (all linear stages)</td>
       <td>Ascend 950DT</td>
       <td>30.4 ms</td>
       <td>10</td>
@@ -125,4 +125,4 @@ The BF16 fleet figures are from the November 13 run on SM120 kernel revision `73
 
 ## Ascend 950DT
 
-Measured on Ascend 950DT (`ascend950dt9582`, CANN 9.3.0, PyTorch 2.10.0 with TorchNPU and `xinfer_kernels_ascend.so`) with the recipes under [examples/ascend/](../examples/ascend/) and Calibrated Per-Tensor Static HiFP8 checkpoints (`tools/quantize_hifp8.py`: 1D MSE weight scales, tapered-headroom balanced Output-MSE static activation scales, and gated algebraic SwiGLU balancing). Single-request P50 figures in the table use NPU DVPP decoding and resizing (`image_preprocess_device="gpu"`) over all 216 recorded requests for WALL-OSS-1.0-Nano (`18.0 ms` HiFP8 / `18.4 ms` MXFP8 / `21.1 ms` BF16 on the default 50-run subset inside `benchmarks/performance.py`) and 50 runs of `flow` + `rtc` for WALL-OSS-0.5 (`H=16, M_vit=2112, P=768`; `29.5 ms` HiFP8 / `33.1 ms` MXFP8 / `44.8 ms` BF16 inside `benchmarks/performance.py`). Closed-loop capacity runs use DVPP image preprocessing (`"image_preprocess_device":"gpu"`, matching `examples/ascend/*.env`) and synthetic RTC observations over 8 rounds of 80 requests per robot (first 20 excluded); WALL-OSS-0.5 BF16 reports linear zero-underflow serving capacity, whereas optimized MXFP8 reaches a bounded 1.5× knee at 9 robots (50.0 req/s) and Calibrated Per-Tensor Static HiFP8 reaches a bounded 1.5× knee at 10 robots, sustains zero underflow through 11 robots, and peaks at 58.6 req/s. See the [Ascend guide](ascend950dt.md), [HiFP8 guide](hifp8.md), and [Ascend 950DT HiFP8 report](ascend950dt_hifp8_report.md) for build, recipe, and `msprof` details.
+Measured on Ascend 950DT (`ascend950dt9582`, CANN 9.3.0, PyTorch 2.10.0 with TorchNPU and `xinfer_kernels_ascend.so`) with the recipes under [examples/ascend/](../examples/ascend/) and Per-Tensor Static HiFP8 checkpoints (`tools/ascend/quantize_hifp8.py`: `--mode calibrated` fast PTQ and `--mode compensated` Hierarchical Trajectory-Aware Error Compensation, `HTEC`, which export identical schema-v1 static tensors and share `0.0 µs` runtime overhead difference). Single-request P50 figures in the table use NPU DVPP decoding and resizing (`image_preprocess_device="gpu"`) over all 216 recorded requests for WALL-OSS-1.0-Nano (`18.0 ms` HiFP8 / `18.4 ms` MXFP8 / `21.1 ms` BF16 on the default 50-run subset inside `benchmarks/performance.py`) and 50 runs of `flow` + `rtc` for WALL-OSS-0.5 (`H=16, M_vit=2112, P=768`; `29.5 ms` HiFP8 / `33.1 ms` MXFP8 / `44.8 ms` BF16 inside `benchmarks/performance.py`). Closed-loop capacity runs use DVPP image preprocessing (`"image_preprocess_device":"gpu"`, matching `examples/ascend/*.env`) and synthetic RTC observations over 8 rounds of 80 requests per robot (first 20 excluded); WALL-OSS-0.5 BF16 reports linear zero-underflow serving capacity, whereas optimized MXFP8 reaches a bounded 1.5× knee at 9 robots (50.0 req/s) and Per-Tensor Static HiFP8 (`Calibrated` and `HTEC`) reaches a bounded 1.5× knee at 10 robots, sustains zero underflow through 11 robots, and peaks at 58.6 req/s. See the [Ascend guide](ascend950dt.md), [HiFP8 guide](hifp8.md), and [Ascend 950DT HiFP8 report](ascend950dt_hifp8_report.md) for build, recipe, and `msprof` details.
